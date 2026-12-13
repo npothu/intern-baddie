@@ -2,6 +2,7 @@ import { assertNotMaintenance } from "./maintenance";
 import type { WithoutSystemFields } from "convex/server";
 import type { Doc } from "./_generated/dataModel";
 import { mutation, query } from "./_generated/server";
+import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { v } from "convex/values";
 import { applyStatus, removeIfUnprogressed } from "./ledger";
 import { postingIdentity, preferredApplyUrl } from "./ingest_extract";
@@ -217,6 +218,72 @@ export const recordStatus = mutation({
 
 // -- match snapshot --------------------------------------------------------
 
+/** The user's digest row, if any (see `matchDigests` in schema.ts). */
+async function loadDigest(ctx: MutationCtx | QueryCtx, user: string) {
+  return ctx.db
+    .query("matchDigests")
+    .withIndex("by_user", (q) => q.eq("user", user))
+    .first();
+}
+
+/** "short:hash" lines -> Map. Malformed lines are ignored. */
+export function unpackDigest(packed: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of (packed ?? "").split("\n")) {
+    const i = line.indexOf(":");
+    if (i > 0) out.set(line.slice(0, i), line.slice(i + 1));
+  }
+  return out;
+}
+
+export function packDigest(hashes: Map<string, string>): string {
+  return [...hashes].map(([short, hash]) => `${short}:${hash}`).join("\n");
+}
+
+/** Write `hashes` (and optionally `sweptAt`) to the user's digest row,
+ * creating it on first use. */
+async function saveDigest(
+  ctx: MutationCtx,
+  user: string,
+  existing: Doc<"matchDigests"> | null,
+  hashes: Map<string, string>,
+  sweptAt?: number,
+) {
+  const patch: { packed: string; sweptAt?: number } = { packed: packDigest(hashes) };
+  if (sweptAt !== undefined) patch.sweptAt = sweptAt;
+  if (existing) {
+    await ctx.db.patch(existing._id, patch);
+  } else {
+    await ctx.db.insert("matchDigests", { user, ...patch });
+  }
+}
+
+/** Drop `short` from the user's digest so the watcher pushes it again if it
+ * is still in its state. No-op when there is no digest or no entry. */
+export async function forgetDigestEntry(ctx: MutationCtx, user: string, short: string) {
+  const digest = await loadDigest(ctx, user);
+  if (!digest) return;
+  const hashes = unpackDigest(digest.packed);
+  if (!hashes.delete(short)) return;
+  await saveDigest(ctx, user, digest, hashes);
+}
+
+/**
+ * The watcher's view of what it already pushed: {packed, sweptAt} ("short:hash"
+ * lines, see schema.ts), or null before the first digest-aware push. One
+ * small document, so the watcher can skip unchanged matches without reading
+ * the matches table.
+ */
+export const getMatchDigest = query({
+  args: { user: v.string(), secret: v.string() },
+  handler: async (ctx, { user, secret }) => {
+    checkSecret(secret);
+    const digest = await loadDigest(ctx, user);
+    if (!digest) return null;
+    return { packed: digest.packed, sweptAt: digest.sweptAt ?? null };
+  },
+});
+
 export const pushMatches = mutation({
   args: {
     user: v.string(),
@@ -227,9 +294,22 @@ export const pushMatches = mutation({
     checkSecret(secret);
     // Pure upsert: the driver chunks a large snapshot across several calls,
     // so a prune here would delete every earlier chunk's rows. See
-    // pruneMatches, called once after the chunks with the whole kept set.
+    // pruneMatches, called after the chunks with the whole kept set.
+    //
+    // An item may carry a transient `hash` (the watcher's content hash of the
+    // item as sent). It is recorded in the user's digest, never on the row,
+    // so the next run can skip the item while it stays unchanged. Callers
+    // that send no hash (the preview seed, tests) leave the digest alone.
+    const digest = await loadDigest(ctx, user);
+    let hashes: Map<string, string> | null = null;
     for (const item of items) {
       const short = item.short;
+      const hash = typeof item.hash === "string" ? item.hash : null;
+      if ("hash" in item) delete item.hash;
+      if (hash) {
+        hashes ??= unpackDigest(digest?.packed);
+        hashes.set(short, hash);
+      }
       // The watcher attaches acquired JD text as a transient `jd` field so
       // the snapshot item itself stays lean; it lands in the row's
       // jobDescription column (where requestBuild/getJobDescription read),
@@ -266,35 +346,99 @@ export const pushMatches = mutation({
         await ctx.db.insert("matches", row);
       }
     }
+    if (hashes) await saveDigest(ctx, user, digest, hashes);
   },
 });
 
+/** Rows scanned per pruneMatches call; the driver loops on the cursor. */
+export const PRUNE_PAGE = 500;
+
+/** True when the user has acted on `short` in a way that makes it history:
+ * applied or saved (tick row, else the snapshot flags), or an applications
+ * ledger entry. Such rows are never pruned. */
+async function isProtected(ctx: MutationCtx, row: Doc<"matches">): Promise<boolean> {
+  const tick = await ctx.db
+    .query("ticks")
+    .withIndex("by_user_short", (q) => q.eq("user", row.user).eq("short", row.short))
+    .first();
+  // Tick rows override the snapshot flags, exactly as the web app reads them.
+  const applied = tick ? tick.applied : row.item?.applied === true;
+  const saved = tick ? tick.saved : row.item?.saved === true;
+  if (applied || saved) return true;
+  const ledger = await ctx.db
+    .query("applications")
+    .withIndex("by_user_short", (q) => q.eq("user", row.user).eq("short", row.short))
+    .first();
+  return ledger !== null;
+}
+
+/**
+ * Delete watcher rows that are no longer wanted, one page of PRUNE_PAGE rows
+ * per call. A row goes when it is absent from `keep` (the watcher's whole
+ * state list) or, with `cutoff` (YYYY-MM-DD), when its item was added before
+ * that date. Never deleted: manually added rows, and rows the user applied
+ * to, saved, or has a ledger entry for (isProtected). Deleted rows also leave
+ * the digest. When the last page is done and a cutoff was given, the
+ * digest's `sweptAt` is stamped so the watcher can sweep about once a day.
+ *
+ * Returns {isDone, cursor, deleted}; the driver calls again with `cursor`
+ * until isDone. Paging is what keeps a large table inside one mutation's
+ * limits (the single-call version failed at ~9k rows).
+ */
 export const pruneMatches = mutation({
   args: {
     user: v.string(),
-    keep: v.array(v.string()),
+    // Either form. `keepPacked` (newline-separated shorts) is what the
+    // watcher sends: a Convex array holds at most 8,192 values and the
+    // watcher's state list is larger than that, which is what made the
+    // single-array version fail on every run.
+    keep: v.optional(v.array(v.string())),
+    keepPacked: v.optional(v.string()),
     secret: v.string(),
+    cutoff: v.optional(v.string()),
+    cursor: v.optional(v.union(v.string(), v.null())),
   },
-  handler: async (ctx, { user, keep, secret }) => {
+  handler: async (ctx, { user, keep, keepPacked, secret, cutoff, cursor }) => {
     checkSecret(secret);
-    // Full-snapshot semantics, over the WHOLE pushed set in one call: rows
-    // whose short is no longer in `keep` are deleted, so the matches table
-    // mirrors the state list exactly.
-    const kept = new Set(keep);
-    const rows = await ctx.db
+    const kept = new Set(keep ?? []);
+    for (const short of (keepPacked ?? "").split("\n")) {
+      if (short) kept.add(short);
+    }
+    const page = await ctx.db
       .query("matches")
       .withIndex("by_user", (q) => q.eq("user", user))
-      .collect();
-    for (const row of rows) {
+      // Byte cap as in migrations.ts: rows can carry up to 20k chars of JD.
+      .paginate({
+        cursor: cursor ?? null,
+        numItems: PRUNE_PAGE,
+        maximumBytesRead: 4 * 1024 * 1024,
+      });
+    const digest = await loadDigest(ctx, user);
+    let hashes: Map<string, string> | null = null;
+    let deleted = 0;
+    for (const row of page.page) {
       // Manually ingested rows are outside the watcher's snapshot: they live
       // only in this table, never in the run state that builds `keep`. Pruning
       // them would delete every hand-added job on the next watcher run (the
       // cron is every 2h), so the snapshot only governs the rows it owns.
       if (row.item?.source === "manual") continue;
-      if (!kept.has(row.short)) {
-        await ctx.db.delete(row._id);
+      const added = row.item?.added;
+      const expired = cutoff !== undefined && typeof added === "string"
+        && added !== "" && added < cutoff;
+      if (kept.has(row.short) && !expired) continue;
+      if (await isProtected(ctx, row)) continue;
+      await ctx.db.delete(row._id);
+      deleted += 1;
+      if (digest) {
+        hashes ??= unpackDigest(digest.packed);
+        hashes.delete(row.short);
       }
     }
+    const stamp = page.isDone && cutoff !== undefined ? Date.now() : undefined;
+    if (hashes || stamp !== undefined) {
+      await saveDigest(ctx, user, digest, hashes ?? unpackDigest(digest?.packed), stamp);
+    }
+    return { isDone: page.isDone, cursor: page.continueCursor, deleted };
   },
 });
 
@@ -331,6 +475,9 @@ export const deleteMatch = mutation({
 
     const isManual = row.item?.source === "manual";
     await ctx.db.delete(row._id);
+    // Forget the watcher's hash too, or the next run would treat the row as
+    // already pushed and it would never come back (see willReturn).
+    if (!isManual) await forgetDigestEntry(ctx, user, short);
 
     const ingests = await ctx.db
       .query("manualIngests")
@@ -609,14 +756,21 @@ export const getHealth = query({
   args: { user: v.string(), secret: v.string() },
   handler: async (ctx, { user, secret }) => {
     checkSecret(secret);
-    const matches = await ctx.db
-      .query("matches")
-      .withIndex("by_user", (q) => q.eq("user", user))
-      .collect();
+    // The watcher's last successful match sync, from its run log (a few
+    // indexed rows) rather than the newest matches.pushedAt: that took a full
+    // matches scan on every page load, and the watcher no longer rewrites
+    // unchanged rows, so pushedAt would go stale on quiet runs anyway. Runs
+    // whose sync failed (matchesSynced: false) are skipped so a broken push
+    // shows as stale, as it did before; the log keeps 7 days.
     let watcherPushedAt: number | null = null;
-    for (const m of matches) {
-      if (watcherPushedAt === null || m.pushedAt > watcherPushedAt) {
-        watcherPushedAt = m.pushedAt;
+    const runs = ctx.db
+      .query("watchRuns")
+      .withIndex("by_user_at", (q) => q.eq("user", user))
+      .order("desc");
+    for await (const run of runs) {
+      if (run.matchesSynced !== false) {
+        watcherPushedAt = run.at;
+        break;
       }
     }
     const account = await ctx.db

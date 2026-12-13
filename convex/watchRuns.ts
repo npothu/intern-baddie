@@ -25,15 +25,18 @@ export const record = mutation({
     newMatches: v.number(),
     scanned: v.optional(v.number()),
     source: v.optional(v.string()),
+    matchesSynced: v.optional(v.boolean()),
     secret: v.string(),
   },
-  handler: async (ctx, { user, at, newMatches, scanned, source, secret }) => {
+  handler: async (ctx, { user, at, newMatches, scanned, source, matchesSynced, secret }) => {
     assertSecret(secret);
-    const row: { user: string; at: number; newMatches: number; scanned?: number; source?: string } = {
-      user, at, newMatches,
-    };
+    const row: {
+      user: string; at: number; newMatches: number; scanned?: number; source?: string;
+      matchesSynced?: boolean;
+    } = { user, at, newMatches };
     if (scanned !== undefined) row.scanned = scanned;
     if (source !== undefined) row.source = source;
+    if (matchesSynced !== undefined) row.matchesSynced = matchesSynced;
     await ctx.db.insert("watchRuns", row);
     const cutoff = Date.now() - RETAIN_MS;
     const stale = await ctx.db

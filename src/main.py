@@ -1045,9 +1045,11 @@ def process_user(user_cfg: dict, candidates: list[Job], state: dict,
                       send_now, resume_paths)
     if not accepted and not notify_cfg.get("email"):
         log.info("user %s: no new matches", name)
+    matches_synced = False
     if user_cfg.get("dashboard"):
-        _sync_dashboard(name, state, dry_run, now, terms_order, user_cfg,
-                        store=store, resolver=resolver)
+        matches_synced = _sync_dashboard(name, state, dry_run, now,
+                                         terms_order, user_cfg,
+                                         store=store, resolver=resolver)
     if store is not None and not dry_run:
         # What this run resolved (yaml + prefs), for the settings page.
         store.put_watch_report(name, prefs_mod.watch_report(
@@ -1060,7 +1062,8 @@ def process_user(user_cfg: dict, candidates: list[Job], state: dict,
         run_row = {
             "at": int(now.timestamp() * 1000),
             "newMatches": len(accepted), "scanned": len(candidates),
-            "source": os.environ.get("GITHUB_EVENT_NAME") or "local"}
+            "source": os.environ.get("GITHUB_EVENT_NAME") or "local",
+            "matchesSynced": matches_synced}
         try:
             store.put_watch_run(name, run_row)
         except Exception:  # noqa: BLE001 - display-only history
@@ -1072,7 +1075,8 @@ MATCH_JD_TRIES = 3   # attempts per match before giving up for good
 
 
 def _matches_with_jds(store, state: dict, name: str,
-                      user_cfg: dict | None, resolver=None) -> list[dict]:
+                      user_cfg: dict | None, resolver=None,
+                      defer: list | None = None) -> list[dict]:
     """The match snapshot to push, with full JD text attached (transient
     `jd` field, consumed by the store's pushMatches) for matches that don't
     have one yet -- so the jobDescription is in the database when the user
@@ -1081,21 +1085,43 @@ def _matches_with_jds(store, state: dict, name: str,
     Acquisition state lives as a tiny flag on the match item in seen.json
     (`jd_state`: "ok"/"miss", `jd_tries`) -- never the text itself, which
     would balloon the state file. Only the Convex store consumes pushed
-    matches, so the GitHub driver skips acquisition entirely."""
+    matches, so the GitHub driver skips acquisition entirely.
+
+    With `defer` (a list), those flag updates are not written to state here:
+    each is appended as a callable for the caller to run once the push has
+    succeeded. Otherwise a failed or skipped push would leave `jd_state: ok`
+    in state for a JD that never reached the store, and it would never be
+    fetched again. The pushed copies carry the new flags either way.
+
+    Matches about to be pruned for age (store.match_expired) are not worth a
+    fetch and are passed through untouched."""
     items = st.matches_items(state, name)
     if isinstance(store, GitHubStore):
         return items
     from types import SimpleNamespace
 
     from .resume import jd_source
+    from .store import match_expired, retention_cutoff
     acquire_jd = jd_source.acquire_jd
+
+    def commit(item: dict, update: dict, drop: tuple[str, ...] = ()) -> None:
+        def apply() -> None:
+            item.update(update)
+            for k in drop:
+                item.pop(k, None)
+        if defer is None:
+            apply()
+        else:
+            defer.append(apply)
 
     llm_cfg = (user_cfg or {}).get("llm")
     budget = MATCH_JD_CAP
+    cutoff = retention_cutoff()
     out: list[dict] = []
     for item in items:
         needs = (item.get("jd_state") != "ok"
-                 and int(item.get("jd_tries", 0)) < MATCH_JD_TRIES)
+                 and int(item.get("jd_tries", 0)) < MATCH_JD_TRIES
+                 and not match_expired(item, cutoff))
         if not needs or budget <= 0:
             out.append(item)
             continue
@@ -1124,16 +1150,17 @@ def _matches_with_jds(store, state: dict, name: str,
         except Exception:  # noqa: BLE001 - acquisition never blocks the push
             text = None
         if text:
-            item["jd_state"] = "ok"
-            item.pop("jd_tries", None)
-            pushed = dict(item)
+            pushed = {k: v for k, v in item.items() if k != "jd_tries"}
+            pushed["jd_state"] = "ok"
+            commit(item, {"jd_state": "ok"}, ("jd_tries",))
             pushed["jd"] = text        # transient: pushMatches strips it
             out.append(pushed)
         else:
-            item["jd_tries"] = int(item.get("jd_tries", 0)) + 1
-            if item["jd_tries"] >= MATCH_JD_TRIES:
-                item["jd_state"] = "miss"
-            out.append(item)
+            update: dict = {"jd_tries": int(item.get("jd_tries", 0)) + 1}
+            if update["jd_tries"] >= MATCH_JD_TRIES:
+                update["jd_state"] = "miss"
+            commit(item, update)
+            out.append({**item, **update})
     return out
 
 
@@ -1141,9 +1168,11 @@ def _sync_dashboard(name: str, state: dict, dry_run: bool, now: dt.datetime,
                     terms_order: list[str],
                     user_cfg: dict | None = None,
                     store: TrackerStore | None = None,
-                    resolver=None) -> None:
+                    resolver=None) -> bool:
     """Update the user's dashboard issue (needs the Actions-provided repo +
-    token; quietly skipped on plain local runs).
+    token; quietly skipped on plain local runs). Returns whether the store's
+    match snapshot was brought up to date (False when skipped or failed),
+    which the run log records for the web app's health dot.
 
     The read-back ticks come from the TrackerStore (same GitHub mechanism);
     when the store can't produce them, sync_user falls back to fetching the
@@ -1152,13 +1181,13 @@ def _sync_dashboard(name: str, state: dict, dry_run: bool, now: dt.datetime,
     if dry_run:
         log.info("user %s: dry run, dashboard issue not updated (%d matches "
                  "in state)", name, len(st.matches_items(state, name)))
-        return
+        return False
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     token = os.environ.get("GITHUB_TOKEN", "")
     if not repo or not token:
         log.info("user %s: GITHUB_REPOSITORY/GITHUB_TOKEN not set -- "
                  "skipping dashboard update", name)
-        return
+        return False
     try:
         if store is None:
             store = make_store(DATA_ROOT, user_cfg or {"name": name})
@@ -1185,10 +1214,18 @@ def _sync_dashboard(name: str, state: dict, dry_run: bool, now: dt.datetime,
                 saved = ledger.load_ledger(lpath)
                 saved[name] = book
                 ledger.save_ledger(saved, lpath)
-        store.push_matches(name, match_facts.for_push(
-            state, _matches_with_jds(store, state, name, user_cfg, resolver)))
+        pending: list = []
+        pushed = store.push_matches(name, match_facts.for_push(
+            state, _matches_with_jds(store, state, name, user_cfg, resolver,
+                                     defer=pending)))
+        if pushed is False:
+            return False
+        for apply in pending:   # JD flags only once the push landed
+            apply()
+        return True
     except Exception:  # noqa: BLE001 - dashboard trouble never blocks delivery
         log.exception("user %s: dashboard update failed", name)
+        return False
 
 
 def _notify_discord(user_cfg: dict, accepted: list[tuple[Job, list[str]]],

@@ -17,6 +17,8 @@ driver, defaulting to github.
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -95,7 +97,10 @@ class TrackerStore(Protocol):
     def record_status(self, user: str, short: str, status: str,
                       note: str = "") -> None: ...
 
-    def push_matches(self, user: str, matches: list[dict]) -> None: ...
+    def push_matches(self, user: str, matches: list[dict]) -> bool | None:
+        """Publish the match snapshot. False means it was skipped (the store
+        is now stale); None/True mean done or nothing to do."""
+        ...
 
     def get_matches(self, user: str) -> list[dict] | None: ...
 
@@ -429,6 +434,51 @@ class GitHubStore:
         raise ApiError("inbox actions need the convex store")
 
 
+# Watcher-owned match rows older than this (by item `added`) are pruned from
+# the Convex store unless the user applied to, saved, or tracked them.
+MATCH_RETAIN_DAYS = 45
+# How often push_matches runs the retention sweep. It pages the whole table,
+# so it runs every ~3 days rather than every run (rows can outlive the window
+# by that much).
+SWEEP_EVERY_MS = 70 * 60 * 60 * 1000
+# Safety bound on sweep pages per run (500 rows each).
+MAX_PRUNE_PAGES = 100
+
+
+def match_expired(item: dict, cutoff: str) -> bool:
+    """True when the item was added before `cutoff` (YYYY-MM-DD) and the user
+    hasn't applied to or saved it -- the rows the retention sweep removes.
+    The applied/saved flags are the state copies, which the dashboard sync
+    refreshes from the store's ticks just before the push."""
+    added = str(item.get("added") or "")
+    if not added or added >= cutoff:
+        return False
+    return not (item.get("applied") or item.get("saved"))
+
+
+def retention_cutoff(today: dt.date | None = None) -> str:
+    today = today or dt.datetime.now(dt.UTC).date()
+    return (today - dt.timedelta(days=MATCH_RETAIN_DAYS)).isoformat()
+
+
+def _unpack_digest(packed: str) -> dict[str, str]:
+    """The digest's "short:hash" lines (convex/tracker.ts packDigest)."""
+    out: dict[str, str] = {}
+    for line in packed.split("\n"):
+        short, sep, h = line.partition(":")
+        if sep and short:
+            out[short] = h
+    return out
+
+
+def match_hash(item: dict) -> str:
+    """Stable content hash of a match item as pushed, ignoring the transient
+    `jd` text. Equal hashes mean the stored row needs no rewrite."""
+    body = {k: v for k, v in item.items() if k != "jd"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
 class ConvexStore:
     """TrackerStore driver over a Convex deployment's HTTP API (no pip
     package: the deployment itself holds the schema + functions in
@@ -585,22 +635,81 @@ class ConvexStore:
             args["snapshot"] = snapshot
         self._post("mutation", "recordStatus", args)
 
-    def push_matches(self, user: str, matches: list[dict]) -> None:
-        """Publish the full match snapshot, augmented with each item's short
-        key (the Convex upsert key). Each chunk is a pure upsert; the
-        full-snapshot prune (rows absent from the WHOLE pushed set) runs once
-        afterward as a separate `pruneMatches` call -- never per chunk, or a
-        >200 snapshot would delete every earlier chunk's rows."""
-        items = [{**m, "short": dashboard.short_key(m["key"])}
-                 for m in matches if m.get("key")]
+    def push_matches(self, user: str, matches: list[dict],
+                     today: dt.date | None = None) -> bool:
+        """Bring the deployment's match rows in line with `matches` (the
+        user's whole state list) while moving as little data as possible.
+        Returns True when the table is up to date, False when the push was
+        skipped; raises ApiError when a write fails.
+
+        1. Read the digest: one small document holding the hash of every row
+           as this watcher last pushed it.
+        2. Push only items whose hash differs (new or changed), each carrying
+           its hash so pushMatches records it. Expired items (match_expired)
+           the digest doesn't know are not pushed: they were pruned, or
+           predate the digest, and must not come back.
+        3. Every few days, sweep: page through the rows deleting those that
+           left state or aged past the retention window, keeping manual rows
+           and anything applied to, saved or in the ledger (server-side).
+
+        Before this, every run rewrote the full snapshot (~9k rows) and that
+        rewrite was most of the deployment's database I/O. If the digest
+        can't be read (e.g. a deployment without the function yet), the push
+        is skipped for this run rather than falling back to a full rewrite."""
+        try:
+            digest = self._post("query", "getMatchDigest",
+                                {"user": user, "secret": self.secret})
+        except ApiError as exc:
+            log.warning("match push skipped for %s: digest read failed (%s)",
+                        user, exc)
+            return False
+        digest = digest if isinstance(digest, dict) else {}
+        hashes = _unpack_digest(digest.get("packed") or "")
+        swept_at = digest.get("sweptAt")
+        cutoff = retention_cutoff(today)
+
+        keep: list[str] = []
+        items: list[dict] = []
+        for m in matches:
+            if not m.get("key"):
+                continue
+            short = dashboard.short_key(m["key"])
+            keep.append(short)
+            h = match_hash(m)
+            # A freshly acquired JD rides along as a transient `jd`; always
+            # send it, even if the rest of the item hashes the same.
+            if hashes.get(short) == h and "jd" not in m:
+                continue
+            if short not in hashes and match_expired(m, cutoff):
+                continue
+            items.append({**m, "short": short, "hash": h})
         for i in range(0, len(items), self.CHUNK):
             self._post("mutation", "pushMatches",
                        {"user": user, "items": items[i:i + self.CHUNK],
                         "secret": self.secret})
-        self._post("mutation", "pruneMatches",
-                   {"user": user,
-                    "keep": [it["short"] for it in items],
-                    "secret": self.secret})
+        log.info("user %s: pushed %d changed match(es) of %d",
+                 user, len(items), len(keep))
+
+        now_ms = dt.datetime.now(dt.UTC).timestamp() * 1000
+        if isinstance(swept_at, (int, float)) and now_ms - swept_at < SWEEP_EVERY_MS:
+            return True
+        cursor = None
+        deleted = 0
+        for _ in range(MAX_PRUNE_PAGES):
+            # Packed, not a list: a Convex array holds at most 8,192 values.
+            args: dict = {"user": user, "keepPacked": "\n".join(keep),
+                          "cutoff": cutoff, "cursor": cursor,
+                          "secret": self.secret}
+            res = self._post("mutation", "pruneMatches", args)
+            if not isinstance(res, dict):
+                break
+            deleted += int(res.get("deleted") or 0)
+            if res.get("isDone", True):
+                break
+            cursor = res.get("cursor")
+        log.info("user %s: retention sweep removed %d match row(s)",
+                 user, deleted)
+        return True
 
     def get_matches(self, user: str) -> list[dict] | None:
         """The pushed match snapshot, item payloads only (storage fields
@@ -767,6 +876,8 @@ class ConvexStore:
             args["scanned"] = int(run["scanned"])
         if run.get("source"):
             args["source"] = str(run["source"])
+        if run.get("matchesSynced") is not None:
+            args["matchesSynced"] = bool(run["matchesSynced"])
         try:
             self._post("mutation", "record", args, module="watchRuns")
         except ApiError as exc:

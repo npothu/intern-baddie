@@ -4,6 +4,7 @@ import datetime as dt
 import json
 
 import httpx
+import pytest
 import yaml
 
 from src import dashboard as db
@@ -639,6 +640,57 @@ def test_sync_dashboard_convex_repaints_digest(monkeypatch):
     assert "- [ ]" not in patched[0]["body"]
     assert "- [x]" not in patched[0]["body"]
     assert "Read-only digest" in patched[0]["body"]
+
+
+@pytest.mark.parametrize("push_result", [True, False, "raise"])
+def test_sync_dashboard_commits_jd_flags_only_after_push(monkeypatch,
+                                                         push_result):
+    """A JD acquired this run is flagged `jd_state: ok` in state only once the
+    push carrying it landed; a skipped or failed push leaves the flag unset
+    so the next run fetches and pushes it again."""
+    # inside the retention window, which runs off the real clock
+    added = dt.datetime.now(dt.UTC).date().isoformat()
+    state = _dashboard_state([_item(1, added=added)])
+    pushed = []
+
+    class _Convex:
+        repo = ""
+        token = ""
+
+        def get_ticks(self, user):
+            return None
+
+        def get_ledger(self, user):
+            return {}
+
+        def push_matches(self, user, matches):
+            pushed.extend(matches)
+            if push_result == "raise":
+                raise store.ApiError("write failed")
+            return push_result
+
+        def get_resume_urls(self, user):
+            return {}
+
+    from src.resume import jd_source
+    monkeypatch.setattr(jd_source, "acquire_jd", lambda shim, **kw: "JD text")
+    monkeypatch.setattr(main, "make_store", lambda root, cfg=None: _Convex())
+    monkeypatch.setattr(main.dashboard, "sync_user", lambda *a, **k: None)
+    _stub_store_ledger(monkeypatch)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/intern-baddie")
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+
+    ok = main._sync_dashboard("example", state, False, NOW, TERMS)
+
+    assert pushed and pushed[0]["jd"] == "JD text"
+    assert pushed[0]["jd_state"] == "ok"
+    item = st.matches_items(state, "example")[0]
+    if push_result is True:
+        assert ok is True
+        assert item.get("jd_state") == "ok"
+    else:
+        assert ok is False
+        assert "jd_state" not in item
 
 
 def test_sync_dashboard_convex_env_unset_skips(monkeypatch):

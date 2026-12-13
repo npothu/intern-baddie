@@ -221,7 +221,7 @@ def test_priority_alert_and_digest_stamp_delivery_before_the_push(
     # one sparkline point per run per user
     assert store.watch_runs == [("example", {
         "at": int(NOW.timestamp() * 1000), "newMatches": 2, "scanned": 2,
-        "source": "schedule"})]
+        "source": "schedule", "matchesSynced": True})]
 
 
 def test_undelivered_match_is_pushed_without_delivery(monkeypatch, tmp_path):

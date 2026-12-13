@@ -18,8 +18,8 @@
 // Write budget (matches-table writes). Per run, at most:
 //   BATCH_LIMIT lease writes + BATCH_LIMIT verdict writes
 //   + MAX_SKIP_WRITES skip reschedules        = 12 + 12 + 40 = 64
-// At 72 runs/day (every 20 min) that caps the probe at 4,608 match writes a
-// day, of which skip reschedules are at most 2,880. Past the skip cap a run
+// At 8 runs/day (every 3 hours) that caps the probe at 512 match writes a
+// day, of which skip reschedules are at most 320. Past the skip cap a run
 // still scans for probeable rows but leaves the extra skippable ones as they
 // are; later runs drain them 40 at a time.
 //
@@ -45,7 +45,7 @@ import {
   type HttpResult,
 } from "./liveness";
 
-/** Rows probed per run. With the cron every 20 min that is ~860 rows/day. */
+/** Rows probed per run. With the cron every 3 hours that is ~96 rows/day. */
 export const BATCH_LIMIT = 12;
 /** Due rows examined per claim, so a run of skippable rows can't stall it. */
 const SCAN_LIMIT = 200;
@@ -103,15 +103,19 @@ async function skipReason(ctx: MutationCtx, row: Doc<"matches">): Promise<string
 export const claimBatch = internalMutation({
   args: { now: v.number(), limit: v.number() },
   handler: async (ctx, { now, limit }): Promise<Claimed[]> => {
-    const rows = await ctx.db
+    // Iterated lazily, not `.take(SCAN_LIMIT)`: take loads every row up front,
+    // so each run read SCAN_LIMIT whole match rows even when the first one was
+    // not due yet - the usual case. Breaking out of the loop stops the read.
+    const rows = ctx.db
       .query("matches")
       .withIndex("by_liveness_due")
-      .order("asc")
-      .take(SCAN_LIMIT);
+      .order("asc");
     const out: Claimed[] = [];
     let skipWrites = 0;
-    for (const row of rows) {
-      if (out.length >= limit) break;
+    let scanned = 0;
+    for await (const row of rows) {
+      if (out.length >= limit || scanned >= SCAN_LIMIT) break;
+      scanned += 1;
       if (row.livenessDueAt !== undefined && row.livenessDueAt > now) break; // index order: rest not due
       const skip = await skipReason(ctx, row);
       if (skip) {

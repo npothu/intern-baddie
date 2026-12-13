@@ -24,11 +24,14 @@ crons.daily(
 );
 
 // Closed-posting probe: a small, paced batch of un-applied, visible matches
-// per run, oldest-due first (convex/liveness_probe.ts). Runs every 20 minutes
-// so each run stays short and the request rate stays low.
+// per run, oldest-due first (convex/liveness_probe.ts). Every 3 hours: each
+// run writes match rows, and every such write invalidates the cached
+// getMatches result that every web app page reads, so a faster cadence turns
+// into a full matches re-read on most page loads (database I/O is the
+// deployment's dominant cost).
 crons.interval(
   "posting liveness probe",
-  { minutes: 20 },
+  { hours: 3 },
   internal.liveness_probe.probeBatch,
   {},
 );
