@@ -18,8 +18,8 @@
 // Write budget (matches-table writes). Per run, at most:
 //   BATCH_LIMIT lease writes + BATCH_LIMIT verdict writes
 //   + MAX_SKIP_WRITES skip reschedules        = 12 + 12 + 40 = 64
-// At 24 runs/day (hourly) that caps the probe at 1,536 match writes a day, of
-// which skip reschedules are at most 960. Past the skip cap a run
+// At 8 runs/day (every 3 hours) that caps the probe at 512 match writes a
+// day, of which skip reschedules are at most 320. Past the skip cap a run
 // still scans for probeable rows but leaves the extra skippable ones as they
 // are; later runs drain them 40 at a time.
 //
@@ -45,7 +45,7 @@ import {
   type HttpResult,
 } from "./liveness";
 
-/** Rows probed per run. With the cron hourly that is ~288 rows/day. */
+/** Rows probed per run. With the cron every 3 hours that is ~96 rows/day. */
 export const BATCH_LIMIT = 12;
 /** Due rows examined per claim, so a run of skippable rows can't stall it. */
 const SCAN_LIMIT = 200;

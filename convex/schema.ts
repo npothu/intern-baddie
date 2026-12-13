@@ -111,15 +111,19 @@ export default defineSchema({
     .index("by_liveness_due", ["livenessDueAt"]),
 
   // One row per user: the content hash of each watcher-owned match row as the
-  // watcher last pushed it (short -> hash), plus when the retention sweep last
-  // finished. The watcher reads this one small document to push only new or
-  // changed matches, instead of rewriting the whole snapshot every run (that
-  // rewrite was most of the deployment's database I/O). pushMatches adds
-  // entries; pruneMatches and deleteMatch remove them, so a deleted row is
-  // pushed again if it is still in the watcher's state.
+  // watcher last pushed it, plus when the retention sweep last finished. The
+  // watcher reads this one small document to push only new or changed
+  // matches, instead of rewriting the whole snapshot every run (that rewrite
+  // was most of the deployment's database I/O). pushMatches adds entries;
+  // pruneMatches and deleteMatch remove them, so a deleted row is pushed
+  // again if it is still in the watcher's state.
+  //
+  // `packed` is "short:hash" lines, not an object: a Convex object holds at
+  // most 1,024 fields and the digest has thousands of entries. As a string it
+  // is ~30 bytes per entry, so the 1 MiB value limit leaves room for ~30k.
   matchDigests: defineTable({
     user: v.string(),
-    hashes: v.record(v.string(), v.string()),
+    packed: v.string(),
     sweptAt: v.optional(v.number()),
   }).index("by_user", ["user"]),
 
@@ -400,6 +404,9 @@ export default defineSchema({
     newMatches: v.number(),  // matches accepted for this user this run
     scanned: v.optional(v.number()),  // candidate jobs evaluated
     source: v.optional(v.string()),   // trigger, e.g. "schedule"
+    // false when this run could not bring the matches table up to date
+    // (getHealth then looks past it); absent on rows from older watchers.
+    matchesSynced: v.optional(v.boolean()),
   }).index("by_user_at", ["user", "at"]),
 
   // In-flight on-demand resume builds. A row is upserted to "building" when

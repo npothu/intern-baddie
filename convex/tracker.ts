@@ -226,16 +226,30 @@ async function loadDigest(ctx: MutationCtx | QueryCtx, user: string) {
     .first();
 }
 
+/** "short:hash" lines -> Map. Malformed lines are ignored. */
+export function unpackDigest(packed: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of (packed ?? "").split("\n")) {
+    const i = line.indexOf(":");
+    if (i > 0) out.set(line.slice(0, i), line.slice(i + 1));
+  }
+  return out;
+}
+
+export function packDigest(hashes: Map<string, string>): string {
+  return [...hashes].map(([short, hash]) => `${short}:${hash}`).join("\n");
+}
+
 /** Write `hashes` (and optionally `sweptAt`) to the user's digest row,
  * creating it on first use. */
 async function saveDigest(
   ctx: MutationCtx,
   user: string,
   existing: Doc<"matchDigests"> | null,
-  hashes: Record<string, string>,
+  hashes: Map<string, string>,
   sweptAt?: number,
 ) {
-  const patch: { hashes: Record<string, string>; sweptAt?: number } = { hashes };
+  const patch: { packed: string; sweptAt?: number } = { packed: packDigest(hashes) };
   if (sweptAt !== undefined) patch.sweptAt = sweptAt;
   if (existing) {
     await ctx.db.patch(existing._id, patch);
@@ -248,16 +262,17 @@ async function saveDigest(
  * is still in its state. No-op when there is no digest or no entry. */
 export async function forgetDigestEntry(ctx: MutationCtx, user: string, short: string) {
   const digest = await loadDigest(ctx, user);
-  if (!digest || !(short in digest.hashes)) return;
-  const hashes = { ...digest.hashes };
-  delete hashes[short];
-  await ctx.db.patch(digest._id, { hashes });
+  if (!digest) return;
+  const hashes = unpackDigest(digest.packed);
+  if (!hashes.delete(short)) return;
+  await saveDigest(ctx, user, digest, hashes);
 }
 
 /**
- * The watcher's view of what it already pushed: {hashes, sweptAt}, or null
- * before the first digest-aware push. One small document, so the watcher can
- * skip unchanged matches without reading the matches table.
+ * The watcher's view of what it already pushed: {packed, sweptAt} ("short:hash"
+ * lines, see schema.ts), or null before the first digest-aware push. One
+ * small document, so the watcher can skip unchanged matches without reading
+ * the matches table.
  */
 export const getMatchDigest = query({
   args: { user: v.string(), secret: v.string() },
@@ -265,7 +280,7 @@ export const getMatchDigest = query({
     checkSecret(secret);
     const digest = await loadDigest(ctx, user);
     if (!digest) return null;
-    return { hashes: digest.hashes, sweptAt: digest.sweptAt ?? null };
+    return { packed: digest.packed, sweptAt: digest.sweptAt ?? null };
   },
 });
 
@@ -286,14 +301,14 @@ export const pushMatches = mutation({
     // so the next run can skip the item while it stays unchanged. Callers
     // that send no hash (the preview seed, tests) leave the digest alone.
     const digest = await loadDigest(ctx, user);
-    let hashes: Record<string, string> | null = null;
+    let hashes: Map<string, string> | null = null;
     for (const item of items) {
       const short = item.short;
       const hash = typeof item.hash === "string" ? item.hash : null;
       if ("hash" in item) delete item.hash;
       if (hash) {
-        hashes ??= { ...(digest?.hashes ?? {}) };
-        hashes[short] = hash;
+        hashes ??= unpackDigest(digest?.packed);
+        hashes.set(short, hash);
       }
       // The watcher attaches acquired JD text as a transient `jd` field so
       // the snapshot item itself stays lean; it lands in the row's
@@ -373,20 +388,33 @@ async function isProtected(ctx: MutationCtx, row: Doc<"matches">): Promise<boole
 export const pruneMatches = mutation({
   args: {
     user: v.string(),
-    keep: v.array(v.string()),
+    // Either form. `keepPacked` (newline-separated shorts) is what the
+    // watcher sends: a Convex array holds at most 8,192 values and the
+    // watcher's state list is larger than that, which is what made the
+    // single-array version fail on every run.
+    keep: v.optional(v.array(v.string())),
+    keepPacked: v.optional(v.string()),
     secret: v.string(),
     cutoff: v.optional(v.string()),
     cursor: v.optional(v.union(v.string(), v.null())),
   },
-  handler: async (ctx, { user, keep, secret, cutoff, cursor }) => {
+  handler: async (ctx, { user, keep, keepPacked, secret, cutoff, cursor }) => {
     checkSecret(secret);
-    const kept = new Set(keep);
+    const kept = new Set(keep ?? []);
+    for (const short of (keepPacked ?? "").split("\n")) {
+      if (short) kept.add(short);
+    }
     const page = await ctx.db
       .query("matches")
       .withIndex("by_user", (q) => q.eq("user", user))
-      .paginate({ cursor: cursor ?? null, numItems: PRUNE_PAGE });
+      // Byte cap as in migrations.ts: rows can carry up to 20k chars of JD.
+      .paginate({
+        cursor: cursor ?? null,
+        numItems: PRUNE_PAGE,
+        maximumBytesRead: 4 * 1024 * 1024,
+      });
     const digest = await loadDigest(ctx, user);
-    let hashes: Record<string, string> | null = null;
+    let hashes: Map<string, string> | null = null;
     let deleted = 0;
     for (const row of page.page) {
       // Manually ingested rows are outside the watcher's snapshot: they live
@@ -401,14 +429,14 @@ export const pruneMatches = mutation({
       if (await isProtected(ctx, row)) continue;
       await ctx.db.delete(row._id);
       deleted += 1;
-      if (digest && row.short in digest.hashes) {
-        hashes ??= { ...digest.hashes };
-        delete hashes[row.short];
+      if (digest) {
+        hashes ??= unpackDigest(digest.packed);
+        hashes.delete(row.short);
       }
     }
     const stamp = page.isDone && cutoff !== undefined ? Date.now() : undefined;
     if (hashes || stamp !== undefined) {
-      await saveDigest(ctx, user, digest, hashes ?? digest?.hashes ?? {}, stamp);
+      await saveDigest(ctx, user, digest, hashes ?? unpackDigest(digest?.packed), stamp);
     }
     return { isDone: page.isDone, cursor: page.continueCursor, deleted };
   },
@@ -728,17 +756,23 @@ export const getHealth = query({
   args: { user: v.string(), secret: v.string() },
   handler: async (ctx, { user, secret }) => {
     checkSecret(secret);
-    // The watcher's last run, from its run log (one indexed row) rather than
-    // the newest matches.pushedAt: that took a full matches scan on every page
-    // load, and the watcher no longer rewrites unchanged rows, so pushedAt
-    // would go stale on quiet runs anyway. The watcher records a run right
-    // after pushing (src/main.py), and only for users with a dashboard.
-    const lastRun = await ctx.db
+    // The watcher's last successful match sync, from its run log (a few
+    // indexed rows) rather than the newest matches.pushedAt: that took a full
+    // matches scan on every page load, and the watcher no longer rewrites
+    // unchanged rows, so pushedAt would go stale on quiet runs anyway. Runs
+    // whose sync failed (matchesSynced: false) are skipped so a broken push
+    // shows as stale, as it did before; the log keeps 7 days.
+    let watcherPushedAt: number | null = null;
+    const runs = ctx.db
       .query("watchRuns")
       .withIndex("by_user_at", (q) => q.eq("user", user))
-      .order("desc")
-      .first();
-    const watcherPushedAt: number | null = lastRun?.at ?? null;
+      .order("desc");
+    for await (const run of runs) {
+      if (run.matchesSynced !== false) {
+        watcherPushedAt = run.at;
+        break;
+      }
+    }
     const account = await ctx.db
       .query("mailAccounts")
       .withIndex("by_user", (q) => q.eq("user", user))

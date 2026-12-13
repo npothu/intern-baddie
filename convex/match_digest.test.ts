@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { convexTest } from "convex-test";
 import schema from "./schema";
 import { api } from "./_generated/api";
-import { PRUNE_PAGE } from "./tracker";
+import { PRUNE_PAGE, unpackDigest } from "./tracker";
 
 // The I/O-saving match push: the digest the watcher diffs against, the paged
 // retention prune, and getHealth reading the run log instead of every match.
@@ -30,6 +30,12 @@ async function digest(t: T) {
   return t.query(api.tracker.getMatchDigest, { user: "u1", secret: SECRET });
 }
 
+/** The digest's entries as a plain object, for equality checks. */
+async function hashes(t: T) {
+  const d = await digest(t);
+  return d ? Object.fromEntries(unpackDigest(d.packed)) : null;
+}
+
 describe("pushMatches digest", () => {
   test("records hashes off the row and leaves the digest alone without them", async () => {
     const t = convexTest(schema);
@@ -39,7 +45,7 @@ describe("pushMatches digest", () => {
       user: "u1", secret: SECRET,
       items: [{ short: "aaaaaaaaaaaa", title: "A", hash: "h1" }],
     });
-    expect(await digest(t)).toEqual({ hashes: { aaaaaaaaaaaa: "h1" }, sweptAt: null });
+    expect(await digest(t)).toEqual({ packed: "aaaaaaaaaaaa:h1", sweptAt: null });
     const [row] = await t.run(async (ctx) => ctx.db.query("matches").collect());
     expect(row.item).toEqual({ short: "aaaaaaaaaaaa", title: "A" });
 
@@ -50,7 +56,7 @@ describe("pushMatches digest", () => {
       items: [{ short: "bbbbbbbbbbbb", title: "B", hash: "h2" },
               { short: "cccccccccccc", title: "C" }],
     });
-    expect((await digest(t))?.hashes).toEqual({ aaaaaaaaaaaa: "h1", bbbbbbbbbbbb: "h2" });
+    expect(await hashes(t)).toEqual({ aaaaaaaaaaaa: "h1", bbbbbbbbbbbb: "h2" });
     expect(await shorts(t)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]);
   });
 
@@ -64,7 +70,7 @@ describe("pushMatches digest", () => {
       user: "u1", short: "aaaaaaaaaaaa", secret: SECRET,
     });
     expect(res.willReturn).toBe(true);
-    expect((await digest(t))?.hashes).toEqual({});
+    expect(await hashes(t)).toEqual({});
   });
 });
 
@@ -102,7 +108,7 @@ describe("pruneMatches retention", () => {
     await t.run(async (ctx) => {
       const d = await ctx.db.query("matchDigests").first();
       await ctx.db.patch(d!._id, {
-        hashes: { ...d!.hashes, expired00001: "x", absent000001: "y" },
+        packed: `${d!.packed}\nexpired00001:x\nabsent000001:y`,
       });
     });
 
@@ -110,16 +116,26 @@ describe("pruneMatches retention", () => {
       "applied00001", "saved0000001", "snapsaved001", "ledger000001",
       "untick000001", "zzzzzzzzzzzz"];
     const res = await t.mutation(api.tracker.pruneMatches, {
-      user: "u1", keep, cutoff: CUTOFF, secret: SECRET,
+      user: "u1", keepPacked: keep.join("\n"), cutoff: CUTOFF, secret: SECRET,
     });
     expect(res).toMatchObject({ isDone: true, deleted: 3 });
     expect(await shorts(t)).toEqual([
       "applied00001", "ledger000001", "manual000001", "noadded00001",
       "recent000001", "saved0000001", "snapsaved001", "zzzzzzzzzzzz",
     ]);
-    const d = await digest(t);
-    expect(d?.hashes).toEqual({ zzzzzzzzzzzz: "hz" });
-    expect(typeof d?.sweptAt).toBe("number");
+    expect(await hashes(t)).toEqual({ zzzzzzzzzzzz: "hz" });
+    expect(typeof (await digest(t))?.sweptAt).toBe("number");
+  });
+
+  test("a keep list past Convex's 8,192-value array cap still works packed", async () => {
+    const t = convexTest(schema);
+    await insertMatch(t, "recent000001", { added: "2026-12-01" });
+    const keep = Array.from({ length: 9500 }, (_, i) => `k${String(i).padStart(11, "0")}`);
+    keep.push("recent000001");
+    await t.mutation(api.tracker.pruneMatches, {
+      user: "u1", keepPacked: keep.join("\n"), cutoff: CUTOFF, secret: SECRET,
+    });
+    expect(await shorts(t)).toEqual(["recent000001"]);
   });
 
   test("without a cutoff only absence prunes and sweptAt is not stamped", async () => {
@@ -176,5 +192,24 @@ describe("getHealth", () => {
       await ctx.db.insert("watchRuns", { user: "u2", at: 9000, newMatches: 2 });
     });
     expect((await health()).watcherPushedAt).toBe(3000);
+  });
+
+  test("runs whose match sync failed do not count as synced", async () => {
+    const t = convexTest(schema);
+    await t.run(async (ctx) => {
+      await ctx.db.insert("watchRuns", { user: "u1", at: 1000, newMatches: 1, matchesSynced: true });
+      await ctx.db.insert("watchRuns", { user: "u1", at: 2000, newMatches: 0, matchesSynced: false });
+    });
+    const h = await t.query(api.tracker.getHealth, { user: "u1", secret: SECRET });
+    expect(h.watcherPushedAt).toBe(1000);
+  });
+
+  test("the digest holds more entries than a Convex object's 1,024 fields", async () => {
+    const t = convexTest(schema);
+    const items = Array.from({ length: 1500 }, (_, i) => ({
+      short: `s${String(i).padStart(11, "0")}`, hash: `h${i}`,
+    }));
+    await t.mutation(api.tracker.pushMatches, { user: "u1", secret: SECRET, items });
+    expect(Object.keys((await hashes(t)) ?? {})).toHaveLength(1500);
   });
 });

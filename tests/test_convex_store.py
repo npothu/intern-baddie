@@ -262,6 +262,15 @@ def _paths(calls):
     return [c["path"] for c in calls]
 
 
+def _digest(hashes, swept_at=None):
+    return {"packed": "\n".join(f"{k}:{v}" for k, v in hashes.items()),
+            "sweptAt": swept_at}
+
+
+def _kept(prune_call):
+    return set(prune_call["args"]["keepPacked"].split("\n"))
+
+
 def test_push_matches_chunks_changed_items_then_sweeps(monkeypatch, tmp_path):
     calls = []
     _mock_client(monkeypatch, _push_recorder(calls))
@@ -282,7 +291,8 @@ def test_push_matches_chunks_changed_items_then_sweeps(monkeypatch, tmp_path):
     # ...then one sweep (never sweptAt) over the FULL kept set with a cutoff
     assert len(prunes) == 1
     prune = prunes[0]["args"]
-    assert set(prune["keep"]) == {dashboard.short_key(i["key"]) for i in items}
+    assert _kept(prunes[0]) == {dashboard.short_key(i["key"]) for i in items}
+    assert "keep" not in prune  # packed: Convex arrays cap at 8,192 values
     assert prune["cutoff"] == "2026-05-06"
     assert prune["cursor"] is None
     assert prune["secret"] == "secret"
@@ -290,9 +300,8 @@ def test_push_matches_chunks_changed_items_then_sweeps(monkeypatch, tmp_path):
 
 def test_push_matches_skips_unchanged_items(monkeypatch, tmp_path):
     a, b = _item(1), _item(2)
-    digest = {"hashes": {dashboard.short_key(a["key"]): store.match_hash(a),
-                         dashboard.short_key(b["key"]): "stale"},
-              "sweptAt": None}
+    digest = _digest({dashboard.short_key(a["key"]): store.match_hash(a),
+                      dashboard.short_key(b["key"]): "stale"})
     calls = []
     _mock_client(monkeypatch, _push_recorder(calls, digest))
     _make_store(monkeypatch, tmp_path).push_matches("example", [a, b],
@@ -305,8 +314,8 @@ def test_push_matches_skips_unchanged_items(monkeypatch, tmp_path):
 def test_push_matches_nothing_changed_sends_no_upsert(monkeypatch, tmp_path):
     a = _item(1)
     now_ms = dt.datetime.now(dt.UTC).timestamp() * 1000
-    digest = {"hashes": {dashboard.short_key(a["key"]): store.match_hash(a)},
-              "sweptAt": now_ms - 60_000}
+    digest = _digest({dashboard.short_key(a["key"]): store.match_hash(a)},
+                     now_ms - 60_000)
     calls = []
     _mock_client(monkeypatch, _push_recorder(calls, digest))
     _make_store(monkeypatch, tmp_path).push_matches("example", [a],
@@ -315,10 +324,16 @@ def test_push_matches_nothing_changed_sends_no_upsert(monkeypatch, tmp_path):
     assert _paths(calls) == ["tracker:getMatchDigest"]
 
 
+def test_push_matches_reports_sync(monkeypatch, tmp_path):
+    calls = []
+    _mock_client(monkeypatch, _push_recorder(calls))
+    assert _make_store(monkeypatch, tmp_path).push_matches(
+        "example", [_item(1)], today=TODAY) is True
+
+
 def test_push_matches_always_sends_fresh_jd(monkeypatch, tmp_path):
     a = _item(1)
-    digest = {"hashes": {dashboard.short_key(a["key"]): store.match_hash(a)},
-              "sweptAt": None}
+    digest = _digest({dashboard.short_key(a["key"]): store.match_hash(a)})
     calls = []
     _mock_client(monkeypatch, _push_recorder(calls, digest))
     _make_store(monkeypatch, tmp_path).push_matches(
@@ -330,20 +345,23 @@ def test_push_matches_always_sends_fresh_jd(monkeypatch, tmp_path):
 def test_push_matches_does_not_resurrect_expired(monkeypatch, tmp_path):
     old_unknown = _item(1, added="2026-01-01")
     old_known = _item(2, added="2026-01-01")
-    digest = {"hashes": {dashboard.short_key(old_known["key"]): "stale"},
-              "sweptAt": None}
+    old_applied = _item(3, added="2026-01-01", applied=True)
+    old_saved = _item(4, added="2026-01-01", saved=True)
+    digest = _digest({dashboard.short_key(old_known["key"]): "stale"})
     calls = []
     _mock_client(monkeypatch, _push_recorder(calls, digest))
     _make_store(monkeypatch, tmp_path).push_matches(
-        "example", [old_unknown, old_known], today=TODAY)
+        "example", [old_unknown, old_known, old_applied, old_saved],
+        today=TODAY)
     upserts = [c for c in calls if c["path"] == "tracker:pushMatches"]
-    # an old row the digest still tracks gets its update; an old one it
-    # doesn't (pruned, or never pushed) is not re-inserted
+    # an old row the digest still tracks gets its update, and applied/saved
+    # ones are history (never expire); an old untouched one the digest
+    # doesn't know (pruned, or never pushed) is not re-inserted
     assert [it["key"] for it in upserts[0]["args"]["items"]] == [
-        old_known["key"]]
+        old_known["key"], old_applied["key"], old_saved["key"]]
     prune = [c for c in calls if c["path"] == "tracker:pruneMatches"][0]
-    # both stay in `keep`: retention, not absence, is what prunes them
-    assert len(prune["args"]["keep"]) == 2
+    # all stay in `keep`: retention, not absence, is what prunes them
+    assert len(_kept(prune)) == 4
 
 
 def test_push_matches_sweep_follows_cursor(monkeypatch, tmp_path):
@@ -366,8 +384,8 @@ def test_push_matches_skips_run_when_digest_unreadable(monkeypatch, tmp_path):
                                          "errorMessage": "no such function"})
 
     _mock_client(monkeypatch, handler)
-    _make_store(monkeypatch, tmp_path).push_matches("example", [_item(1)],
-                                                    today=TODAY)
+    assert _make_store(monkeypatch, tmp_path).push_matches(
+        "example", [_item(1)], today=TODAY) is False
     # never a blind full rewrite: one failed read and nothing else
     assert calls == ["tracker:getMatchDigest"]
 
@@ -771,12 +789,12 @@ def test_migrate_live_writes(monkeypatch, tmp_path, capsys):
     rc = mig.main(["--root", str(tmp_path)])
     assert rc == 0
     # 2 tick writes in ONE setTicks; 2 ledger history entries; then the
-    # match push: a digest read, upserts only for matches inside the retention
-    # window (the fixture's are months old against the real clock, so none),
-    # and the first sweep.
+    # match push: a digest read, one upsert (the fixture's matches are months
+    # old against the real clock, so only the applied one is sent - history
+    # never expires), and the first sweep.
     assert calls == ["tracker:setTicks", "tracker:recordStatus",
                      "tracker:recordStatus", "tracker:getMatchDigest",
-                     "tracker:pruneMatches"]
+                     "tracker:pushMatches", "tracker:pruneMatches"]
     out = capsys.readouterr().out
     assert "migrated 1 user(s)" in out
 
