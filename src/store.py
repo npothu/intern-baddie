@@ -17,6 +17,8 @@ driver, defaulting to github.
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -429,6 +431,23 @@ class GitHubStore:
         raise ApiError("inbox actions need the convex store")
 
 
+# Watcher-owned match rows older than this (by item `added`) are pruned from
+# the Convex store unless the user applied to, saved, or tracked them.
+MATCH_RETAIN_DAYS = 45
+# How often push_matches runs the retention sweep (it pages the whole table).
+SWEEP_EVERY_MS = 20 * 60 * 60 * 1000
+# Safety bound on sweep pages per run (500 rows each).
+MAX_PRUNE_PAGES = 100
+
+
+def match_hash(item: dict) -> str:
+    """Stable content hash of a match item as pushed, ignoring the transient
+    `jd` text. Equal hashes mean the stored row needs no rewrite."""
+    body = {k: v for k, v in item.items() if k != "jd"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
 class ConvexStore:
     """TrackerStore driver over a Convex deployment's HTTP API (no pip
     package: the deployment itself holds the schema + functions in
@@ -585,22 +604,78 @@ class ConvexStore:
             args["snapshot"] = snapshot
         self._post("mutation", "recordStatus", args)
 
-    def push_matches(self, user: str, matches: list[dict]) -> None:
-        """Publish the full match snapshot, augmented with each item's short
-        key (the Convex upsert key). Each chunk is a pure upsert; the
-        full-snapshot prune (rows absent from the WHOLE pushed set) runs once
-        afterward as a separate `pruneMatches` call -- never per chunk, or a
-        >200 snapshot would delete every earlier chunk's rows."""
-        items = [{**m, "short": dashboard.short_key(m["key"])}
-                 for m in matches if m.get("key")]
+    def push_matches(self, user: str, matches: list[dict],
+                     today: dt.date | None = None) -> None:
+        """Bring the deployment's match rows in line with `matches` (the
+        user's whole state list) while moving as little data as possible.
+
+        1. Read the digest: one small document holding the hash of every row
+           as this watcher last pushed it.
+        2. Push only items whose hash differs (new or changed), each carrying
+           its hash so pushMatches records it. Items added more than
+           MATCH_RETAIN_DAYS ago that the digest doesn't know are not pushed:
+           they were pruned (or predate the digest) and must not come back.
+        3. About once a day, sweep: page through the rows deleting those that
+           left state or aged past the retention window, keeping manual rows
+           and anything applied to, saved or in the ledger (server-side).
+
+        Before this, every run rewrote the full snapshot (~9k rows) and that
+        rewrite was most of the deployment's database I/O. If the digest
+        can't be read (e.g. a deployment without the function yet), the push
+        is skipped for this run rather than falling back to a full rewrite."""
+        try:
+            digest = self._post("query", "getMatchDigest",
+                                {"user": user, "secret": self.secret})
+        except ApiError as exc:
+            log.warning("match push skipped for %s: digest read failed (%s)",
+                        user, exc)
+            return
+        digest = digest if isinstance(digest, dict) else {}
+        hashes = digest.get("hashes") or {}
+        swept_at = digest.get("sweptAt")
+        today = today or dt.datetime.now(dt.UTC).date()
+        cutoff = (today - dt.timedelta(days=MATCH_RETAIN_DAYS)).isoformat()
+
+        keep: list[str] = []
+        items: list[dict] = []
+        for m in matches:
+            if not m.get("key"):
+                continue
+            short = dashboard.short_key(m["key"])
+            keep.append(short)
+            h = match_hash(m)
+            # A freshly acquired JD rides along as a transient `jd`; always
+            # send it, even if the rest of the item hashes the same.
+            if hashes.get(short) == h and "jd" not in m:
+                continue
+            added = str(m.get("added") or "")
+            if short not in hashes and added and added < cutoff:
+                continue
+            items.append({**m, "short": short, "hash": h})
         for i in range(0, len(items), self.CHUNK):
             self._post("mutation", "pushMatches",
                        {"user": user, "items": items[i:i + self.CHUNK],
                         "secret": self.secret})
-        self._post("mutation", "pruneMatches",
-                   {"user": user,
-                    "keep": [it["short"] for it in items],
-                    "secret": self.secret})
+        log.info("user %s: pushed %d changed match(es) of %d",
+                 user, len(items), len(keep))
+
+        now_ms = dt.datetime.now(dt.UTC).timestamp() * 1000
+        if isinstance(swept_at, (int, float)) and now_ms - swept_at < SWEEP_EVERY_MS:
+            return
+        cursor = None
+        deleted = 0
+        for _ in range(MAX_PRUNE_PAGES):
+            args: dict = {"user": user, "keep": keep, "cutoff": cutoff,
+                          "cursor": cursor, "secret": self.secret}
+            res = self._post("mutation", "pruneMatches", args)
+            if not isinstance(res, dict):
+                break
+            deleted += int(res.get("deleted") or 0)
+            if res.get("isDone", True):
+                break
+            cursor = res.get("cursor")
+        log.info("user %s: retention sweep removed %d match row(s)",
+                 user, deleted)
 
     def get_matches(self, user: str) -> list[dict] | None:
         """The pushed match snapshot, item payloads only (storage fields

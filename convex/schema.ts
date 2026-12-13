@@ -110,6 +110,19 @@ export default defineSchema({
     .index("by_user", ["user"])
     .index("by_liveness_due", ["livenessDueAt"]),
 
+  // One row per user: the content hash of each watcher-owned match row as the
+  // watcher last pushed it (short -> hash), plus when the retention sweep last
+  // finished. The watcher reads this one small document to push only new or
+  // changed matches, instead of rewriting the whole snapshot every run (that
+  // rewrite was most of the deployment's database I/O). pushMatches adds
+  // entries; pruneMatches and deleteMatch remove them, so a deleted row is
+  // pushed again if it is still in the watcher's state.
+  matchDigests: defineTable({
+    user: v.string(),
+    hashes: v.record(v.string(), v.string()),
+    sweptAt: v.optional(v.number()),
+  }).index("by_user", ["user"]),
+
 // -- Gmail mail-sync ------------------------------------------------------
   //
   // Three tables backing the mail-sync feature (see convex/mail.ts). The
