@@ -60,6 +60,8 @@ export const USER_TABLES: ReadonlyArray<readonly [string, string, KeySpec]> = [
   ["referrals", "by_user", { kind: "none" }],
   ["referralNotes", "by_user", { kind: "none" }],
   ["watchRuns", "by_user_at", { kind: "none" }],
+  // One digest per user (tracker.ts loadDigest reads the first).
+  ["matchDigests", "by_user", { kind: "singleton" }],
 ] as const;
 
 const TABLE_NAMES = USER_TABLES.map(([t]) => t);
