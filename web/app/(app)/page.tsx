@@ -38,7 +38,7 @@ export type TriageRow = {
   salary: string;
   url: string;
   resumeUrl: string | null;
-  /** Full build metadata (report, previous version) for the report dialog. */
+  /** Build summary and links. The dialog loads one full report on open. */
   resumeMeta?: ResumeMeta | null;
   applied: boolean;
   saved: boolean;
@@ -58,7 +58,7 @@ export default async function AppPage() {
   // Preferences ride along so the surface reflects them on this render:
   // priority employers pin their rows now, and terms switched off stay out
   // of the way. A failed preferences read degrades to "no preferences known".
-  const [core, resumes] = await Promise.all([loadCore(user), getResumeUrls(user)]);
+  const [core, resumes] = await Promise.all([loadCore(user), getResumeUrls(user, { summariesOnly: true })]);
 
   const matches: TriageRow[] = toTriageRows(core, resumes);
   const applications: TrackerRow[] = buildTrackerRows(core.ledger, core.matches, resumes);

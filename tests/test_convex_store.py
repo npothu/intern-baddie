@@ -518,7 +518,7 @@ def test_every_read_query_carries_the_secret(monkeypatch, tmp_path):
         "tracker:getTicks": _success([]),
         "tracker:getLedger": _success([]),
         "tracker:getMatches": _success([]),
-        "tracker:getResumeUrls": _success([]),
+        "tracker:getResumeLinks": _success([]),
         "mail:getActions": _success({"actions": [], "health": None}),
     }
 
@@ -594,15 +594,14 @@ def test_put_resume_raises_when_upload_is_degraded(monkeypatch, tmp_path):
 def test_get_resume_urls_returns_serving_urls(monkeypatch, tmp_path):
     def handler(request):
         body = json.loads(request.content)
-        assert body["path"] == "tracker:getResumeUrls"
+        assert body["path"] == "tracker:getResumeLinks"
         assert body["args"] == {"user": "example", "secret": "secret"}
         return _success([
             {"short": "ab" * 6,
-             "url": "https://test.convex.cloud/api/storage/abc",
-             "filename": "Jane_Doe_Acme.docx"},
+             "url": "https://test.convex.cloud/api/storage/abc"},
             {"short": "cd" * 6,
-             "url": "https://test.convex.cloud/api/storage/def",
-             "filename": "Jane_Doe_Beta.docx"},
+             "url": "https://test.convex.cloud/api/storage/def"},
+            {"short": "ef" * 6, "url": None},
         ])
 
     _mock_client(monkeypatch, handler)
@@ -615,7 +614,7 @@ def test_get_resume_urls_returns_serving_urls(monkeypatch, tmp_path):
 def test_get_resume_urls_empty_when_absent(monkeypatch, tmp_path):
     def handler(request):
         body = json.loads(request.content)
-        assert body["path"] == "tracker:getResumeUrls"
+        assert body["path"] == "tracker:getResumeLinks"
         return _success([])
 
     _mock_client(monkeypatch, handler)
@@ -834,7 +833,7 @@ def test_hub_with_convex_store_refresh_overlays_ticks(monkeypatch, tmp_path):
             return _success(convex_rows)
         if body["path"] == "tracker:getLedger":
             return _success([])
-        if body["path"] == "tracker:getResumeUrls":
+        if body["path"] == "tracker:getResumeLinks":
             return _success([])
         raise AssertionError(f"unexpected convex call {body['path']}")
 

@@ -489,6 +489,7 @@ export function Triage({
   // and the set of rows whose report icon should play its "just built" pulse.
   const [reportShort, setReportShort] = useState<string | null>(null);
   const [buildPromptShort, setBuildPromptShort] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [metaCache, setMetaCache] = useState<Record<string, ResumeMeta>>({});
   const [justBuilt, setJustBuilt] = useState<Set<string>>(new Set());
 
@@ -499,9 +500,12 @@ export function Triage({
   );
 
   const refreshMeta = useCallback((short: string) => {
+    setReportError(null);
     void fetchResumeMeta(short)
       .then((meta) => {
-        if (meta) {
+        if (!meta) {
+          setReportError(short);
+        } else {
           setMetaCache((prev) => ({ ...prev, [short]: meta }));
           setRows((prev) =>
             prev.map((row) =>
@@ -510,7 +514,7 @@ export function Triage({
           );
         }
       })
-      .catch(() => {});
+      .catch(() => setReportError(short));
   }, []);
 
   function openReport(row: TriageRow) {
@@ -1550,6 +1554,7 @@ export function Triage({
           rows.find((r) => r.short === reportShort)?.company ?? "Resume"
         }
         short={reportShort}
+        loadFailed={reportError === reportShort}
         meta={(() => {
           const r = rows.find((x) => x.short === reportShort);
           return r ? metaFor(r) : null;
@@ -1975,7 +1980,7 @@ function MobileCard({
               href={row.resumeUrl}
               onBuild={onBuild}
               error={buildError}
-              noJd={row.resumeMeta?.report?.jdSource === "stub"}
+              noJd={(row.resumeMeta?.report ?? row.resumeMeta?.stats)?.jdSource === "stub"}
               format={row.resumeMeta?.format}
             />
             {buildState === "built" && (

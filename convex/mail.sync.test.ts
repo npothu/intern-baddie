@@ -20,6 +20,7 @@ beforeAll(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 // -- fixtures ----------------------------------------------------------------
@@ -345,4 +346,69 @@ test("startWatch does not overwrite an existing historyId", async () => {
   const account = await getAccountRow(t);
   expect(account!.historyId).toBe("old"); // anchor only when unset
   expect(account!.watchExpiration).toBe(1789200000000);
+});
+
+test("sync fetches only fresh ids once across duplicate pages, users and replays", async () => {
+  const t = convexTest(schema);
+  await seedAccount(t, { historyId: "100" });
+  const known = Array.from({ length: 101 }, (_, i) => ({ id: String(i) }));
+  await t.run(async (ctx) => {
+    for (const { id } of [...known, { id: "fresh" }]) {
+      await ctx.db.insert("mailMessages", {
+        user: id === "fresh" ? "other" : "u1", gmailMessageId: id,
+        processedAt: 1, outcome: "ignored", threadId: "th",
+      });
+    }
+  });
+  const fetched: string[] = [];
+  stubFetch(async (url) => {
+    if (url.includes("/history")) {
+      return okJson(url.includes("pageToken=next")
+        ? { history: [{ id: 201, messages: [{ id: "fresh" }] }] }
+        : { history: [{ id: 200, messages: [...known, { id: "fresh" }] }], nextPageToken: "next" });
+    }
+    if (url.includes("/messages/")) fetched.push(new URL(url).pathname.split("/").pop()!);
+    return happyRouter()(url);
+  });
+  await t.action(internal.mail.sync, { user: "u1" });
+  await t.action(internal.mail.sync, { user: "u1" });
+  expect(fetched).toEqual(["fresh"]);
+  expect(await t.query(internal.mail.unrecordedIds, { user: "u1", ids: ["fresh", "new"] }))
+    .toEqual(["new"]);
+  expect((await getAccountRow(t))?.historyId).toBe("201");
+});
+
+test("switching accounts during history lookup stops the old sync before Gmail fetch", async () => {
+  const t = convexTest(schema);
+  await seedAccount(t, { historyId: "100" });
+  const old = await getAccountRow(t);
+  const fetched: string[] = [];
+  stubFetch(async (url) => {
+    if (url.includes("/history")) {
+      await t.run((ctx) => ctx.db.delete(old!._id));
+      await seedAccount(t, { email: "new@example.com", historyId: "1" });
+    }
+    if (url.includes("/messages/")) fetched.push(url);
+    return happyRouter()(url);
+  });
+  await t.action(internal.mail.sync, { user: "u1" });
+  expect(fetched).toEqual([]);
+  expect(await t.run((ctx) => ctx.db.query("mailMessages").collect())).toEqual([]);
+  expect(await getAccountRow(t)).toMatchObject({ email: "new@example.com", historyId: "1" });
+});
+
+test("overlapping pushes queue a follow-up instead of classifying concurrently", async () => {
+  vi.useFakeTimers();
+  const t = convexTest(schema);
+  await seedAccount(t, { historyId: "100", syncUntil: Date.now() - 1 });
+  const args = { user: "u1" };
+  const worker = await t.mutation(internal.mail.beginSync, args);
+  expect(worker).not.toBeNull();
+  expect(await t.mutation(internal.mail.beginSync, args)).toBeNull();
+  expect((await getAccountRow(t))?.syncPending).toBe(true);
+  stubFetch(happyRouter());
+  await t.mutation(internal.mail.finishSync, { rowId: worker!._id, syncUntil: worker!.syncUntil });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(await t.run((ctx) => ctx.db.query("mailMessages").collect())).toHaveLength(1);
+  expect((await getAccountRow(t))?.syncUntil).toBeUndefined();
 });

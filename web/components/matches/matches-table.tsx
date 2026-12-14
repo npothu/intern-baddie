@@ -352,7 +352,7 @@ function ResumeCell({
   onOpenReport: () => void;
 }) {
   if (state === "built") {
-    const stub = meta?.report?.jdSource === "stub";
+    const stub = (meta?.report ?? meta?.stats)?.jdSource === "stub";
     return (
       <>
         <a
@@ -446,7 +446,7 @@ function MatchPanel({
   meta: ResumeMeta | null;
   handlers: MatchHandlers;
 }) {
-  const report = state === "built" ? meta?.report ?? null : null;
+  const report = state === "built" ? meta?.report ?? meta?.stats ?? null : null;
   const notes = worthKnowing(row, report);
   const facts = panelFacts(row, todayIso);
   const resumeUrl = state === "built" ? row.resumeUrl : null;

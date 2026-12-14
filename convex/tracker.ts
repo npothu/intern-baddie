@@ -1,3 +1,4 @@
+import { readReport, reportStats, rotateReports } from "./resume_reports";
 import { assertNotMaintenance } from "./maintenance";
 import type { WithoutSystemFields } from "convex/server";
 import type { Doc } from "./_generated/dataModel";
@@ -626,8 +627,7 @@ export const attachResume = mutation({
         prevDocxStorageId: existing.docxStorageId,
         prevDocxFilename: existing.docxFilename,
         prevUpdatedAt: existing.updatedAt,
-        prevReport: existing.report,
-        report: undefined,
+        ...await rotateReports(ctx, existing),
       });
     } else {
       await ctx.db.insert("resumes", {
@@ -669,6 +669,8 @@ export const restoreResume = mutation({
       prevDocxStorageId: existing.docxStorageId,
       prevDocxFilename: existing.docxFilename,
       prevUpdatedAt: existing.updatedAt,
+      reportRef: existing.prevReportRef,
+      prevReportRef: existing.reportRef,
       report: existing.prevReport,
       prevReport: existing.report,
     });
@@ -676,24 +678,41 @@ export const restoreResume = mutation({
   },
 });
 
-// Serving URLs for a user's built resumes, one query over the by_user index
-// (never one HTTP round-trip per row). Only rows whose storage URL resolves
-// are returned. Reads are gated too - the URLs expose resumes the caller
-// must be authorized to see.
-export const getResumeUrls = query({
+// The watcher needs only the current storage URL, never previous files,
+// DOCX companions or reports.
+export const getResumeLinks = query({
   args: { user: v.string(), secret: v.string() },
   handler: async (ctx, { user, secret }) => {
     checkSecret(secret);
-    const rows = await ctx.db
-      .query("resumes")
-      .withIndex("by_user", (q) => q.eq("user", user))
-      .collect();
+    const out = [];
+    for await (const row of ctx.db.query("resumes").withIndex("by_user", q => q.eq("user", user))) {
+      const url = await ctx.storage.getUrl(row.storageId);
+      if (url) out.push({ short: row.short, url });
+    }
+    return out;
+  },
+});
+
+// Default to full reports for existing clients and GET /resumes. The web
+// list asks for summaries, then the dialog loads a single full build.
+export const getResumeUrls = query({
+  args: {
+    user: v.string(), secret: v.string(),
+    short: v.optional(v.string()), summariesOnly: v.optional(v.boolean()),
+  },
+  handler: async (ctx, { user, secret, short, summariesOnly }) => {
+    checkSecret(secret);
+    const rows = short === undefined
+      ? await ctx.db.query("resumes").withIndex("by_user", q => q.eq("user", user)).collect()
+      : await ctx.db.query("resumes").withIndex("by_user_short", q =>
+          q.eq("user", user).eq("short", short)).collect();
     const out: {
       short: string;
       url: string;
       filename: string;
       updatedAt: number;
       report: unknown;
+      stats?: ReturnType<typeof reportStats>;
       format: "pdf" | "docx";
       docxUrl: string | null;
       docxFilename: string | null;
@@ -711,7 +730,8 @@ export const getResumeUrls = query({
           url,
           filename: row.filename,
           updatedAt: row.updatedAt,
-          report: row.report ?? null,
+          report: summariesOnly ? null : await readReport(ctx, row),
+          ...(summariesOnly ? { stats: row.reportRef?.stats ?? reportStats(row.report) } : {}),
           format: row.artifactFormat ?? "docx",
           docxUrl: row.docxStorageId
             ? await ctx.storage.getUrl(row.docxStorageId)

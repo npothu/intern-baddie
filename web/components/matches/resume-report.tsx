@@ -600,6 +600,7 @@ export function ResumeReportDialog({
   company,
   short,
   meta,
+  loadFailed,
   onOpenChange,
   onRebuild,
   onRestore,
@@ -609,6 +610,7 @@ export function ResumeReportDialog({
   /** Open while non-null. */
   short: string | null;
   meta: ResumeMeta | null;
+  loadFailed: boolean;
   onOpenChange: (open: boolean) => void;
   onRebuild: (short: string, opts: RebuildOpts) => void;
   onRestore: (short: string) => void;
@@ -699,8 +701,11 @@ export function ResumeReportDialog({
 
         {!report ? (
           <p className="py-4 text-[13px] text-ink-2">
-            No report is stored for this build - it predates build reports.
-            Rebuilding will produce one.
+            {loadFailed
+              ? "Could not load the report. Close and reopen to retry."
+              : meta?.stats
+                ? "Loading report…"
+                : "No report is stored for this build. Rebuilding will produce one."}
           </p>
         ) : (
           <>
