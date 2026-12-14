@@ -1,5 +1,5 @@
 import { summarizeReport } from "../shared/resume-report";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 
 // Keep just the counts and JD warning used by the matches list. Older
@@ -28,8 +28,14 @@ export async function readReport(ctx: QueryCtx, row: Doc<"resumes">) {
 
 // Both the watcher upload and the native builder retain exactly one previous
 // build. Move legacy inline reports out on the next write as well.
+// A report doc already gone (manual delete, partial restore) must not block
+// rebuilds or deletes of the resume that pointed at it.
+async function deleteReportDoc(ctx: MutationCtx, id: Id<"resumeReports">) {
+  if (await ctx.db.get(id)) await ctx.db.delete(id);
+}
+
 export async function rotateReports(ctx: MutationCtx, row: Doc<"resumes">) {
-  if (row.prevReportRef) await ctx.db.delete(row.prevReportRef.id);
+  if (row.prevReportRef) await deleteReportDoc(ctx, row.prevReportRef.id);
   return {
     prevReportRef: row.reportRef ?? await saveReport(ctx, row.report),
     prevReport: undefined,
@@ -39,6 +45,6 @@ export async function rotateReports(ctx: MutationCtx, row: Doc<"resumes">) {
 }
 
 export async function deleteReports(ctx: MutationCtx, row: Doc<"resumes">) {
-  if (row.reportRef) await ctx.db.delete(row.reportRef.id);
-  if (row.prevReportRef) await ctx.db.delete(row.prevReportRef.id);
+  if (row.reportRef) await deleteReportDoc(ctx, row.reportRef.id);
+  if (row.prevReportRef) await deleteReportDoc(ctx, row.prevReportRef.id);
 }

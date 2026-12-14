@@ -500,7 +500,7 @@ export function Triage({
   );
 
   const refreshMeta = useCallback((short: string) => {
-    setReportError(null);
+    setReportError((prev) => (prev === short ? null : prev));
     void fetchResumeMeta(short)
       .then((meta) => {
         if (!meta) {

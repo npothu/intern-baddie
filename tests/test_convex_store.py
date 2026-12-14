@@ -630,6 +630,25 @@ def test_get_resume_urls_empty_on_api_error(monkeypatch, tmp_path):
     assert _make_store(monkeypatch, tmp_path).get_resume_urls("example") == {}
 
 
+def test_get_resume_urls_falls_back_to_full_query(monkeypatch, tmp_path):
+    """An older deployment without getResumeLinks still yields links."""
+    paths = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        paths.append(body["path"])
+        if body["path"] == "tracker:getResumeLinks":
+            return httpx.Response(200, json={"status": "error",
+                                              "errorMessage": "no such fn"})
+        return _success([{"short": "ab" * 6, "url": "https://x/1",
+                          "report": {"big": True}}])
+
+    _mock_client(monkeypatch, handler)
+    assert _make_store(monkeypatch, tmp_path).get_resume_urls("example") == {
+        "ab" * 6: "https://x/1"}
+    assert paths == ["tracker:getResumeLinks", "tracker:getResumeUrls"]
+
+
 def test_put_profile_sends_data_as_a_json_string(monkeypatch, tmp_path):
     """Convex field names must be non-control ASCII, so a profile dict (which
     can carry user-authored dict keys, e.g. a project name with an em dash)

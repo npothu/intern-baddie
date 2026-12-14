@@ -172,7 +172,10 @@ export const deleteUserBatch = internalMutation({
   handler: async (ctx, { table, user, limit }) => {
     if (!maintenanceOn()) throw new ConvexError("TRACKER_MAINTENANCE must be 1 while deleting rows");
     const page = await rowsFor(ctx.db, table, user).paginate({
-      cursor: null, numItems: limit, maximumBytesRead: MOVE_BATCH_BYTES,
+      // Each resumes row also deletes up to two report docs that this byte
+      // budget does not see; keep those pages small.
+      cursor: null, numItems: table === "resumes" ? Math.min(limit, 20) : limit,
+      maximumBytesRead: MOVE_BATCH_BYTES,
     });
     let files = 0;
     for (const row of page.page) {

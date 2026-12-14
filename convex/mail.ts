@@ -610,14 +610,25 @@ export const stampError = internalMutation({
 // into one follow-up. A lease longer than the action timeout lets the next
 // push or reconcile recover if the worker dies without running finally.
 export const beginSync = internalMutation({
-  args: { user: v.string() },
-  handler: async (ctx, { user }) => {
+  // staleLease: set only by the recovery run scheduled below. It acts only
+  // when that exact lease was never released; a released lease already
+  // scheduled its own follow-up, so the recovery run is a no-op then.
+  args: { user: v.string(), staleLease: v.optional(v.number()) },
+  handler: async (ctx, { user, staleLease }) => {
     const row = await ctx.db.query("mailAccounts")
       .withIndex("by_user", (q) => q.eq("user", user)).first();
     if (!row) return null;
+    if (staleLease !== undefined && row.syncUntil !== staleLease) return null;
     const now = Date.now();
     if (row.syncUntil && row.syncUntil > now) {
-      if (!row.syncPending) await ctx.db.patch(row._id, { syncPending: true });
+      if (!row.syncPending) {
+        await ctx.db.patch(row._id, { syncPending: true });
+        // If the leaseholder dies without finally (action timeout, runtime
+        // kill), nothing would drain this push until the next one or the
+        // daily reconcile. Recover right after the lease expires.
+        await ctx.scheduler.runAt(row.syncUntil + 1_000, internal.mail.sync,
+          { user, staleLease: row.syncUntil });
+      }
       return null;
     }
     const syncUntil = now + 15 * 60_000;
@@ -1296,9 +1307,9 @@ export const notePush = internalMutation({
 });
 
 export const sync = internalAction({
-  args: { user: v.string() },
-  handler: async (ctx, { user }) => {
-    const account = await ctx.runMutation(internal.mail.beginSync, { user });
+  args: { user: v.string(), staleLease: v.optional(v.number()) },
+  handler: async (ctx, { user, staleLease }) => {
+    const account = await ctx.runMutation(internal.mail.beginSync, { user, staleLease });
     if (!account) return;
     let error: string | undefined;
     const rowId = account._id;

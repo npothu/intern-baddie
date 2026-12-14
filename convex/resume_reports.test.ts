@@ -48,6 +48,13 @@ test("legacy and migrated links, summaries and full reports agree across restore
   });
   expect((await t.query(api.tracker.getResumeUrls, key))[0].report).toBeNull();
   expect(await t.run(ctx => ctx.db.query("resumeReports").collect())).toHaveLength(1);
+  // A report doc already gone must not block rebuilds or deletes.
+  await t.run(async (ctx) => {
+    for (const doc of await ctx.db.query("resumeReports").collect()) await ctx.db.delete(doc._id);
+  });
+  await t.mutation(api.tracker.attachResume, {
+    ...key, filename: "newer.docx", storageId: await t.run(ctx => ctx.storage.store(new Blob(["newer"]))),
+  });
   await t.mutation(api.resume.deleteResume, key);
   expect(await t.run(ctx => ctx.db.query("resumeReports").collect())).toEqual([]);
   expect(await t.query(api.tracker.getResumeLinks, args)).toEqual([]);

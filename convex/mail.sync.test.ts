@@ -397,6 +397,20 @@ test("switching accounts during history lookup stops the old sync before Gmail f
   expect(await getAccountRow(t)).toMatchObject({ email: "new@example.com", historyId: "1" });
 });
 
+test("a push queued behind a crashed worker still runs once the lease expires", async () => {
+  vi.useFakeTimers();
+  const t = convexTest(schema);
+  await seedAccount(t, { historyId: "100" });
+  const args = { user: "u1" };
+  // The worker takes the lease and dies without finishSync.
+  expect(await t.mutation(internal.mail.beginSync, args)).not.toBeNull();
+  expect(await t.mutation(internal.mail.beginSync, args)).toBeNull();
+  stubFetch(happyRouter());
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(await t.run((ctx) => ctx.db.query("mailMessages").collect())).toHaveLength(1);
+  expect((await getAccountRow(t))?.syncUntil).toBeUndefined();
+});
+
 test("overlapping pushes queue a follow-up instead of classifying concurrently", async () => {
   vi.useFakeTimers();
   const t = convexTest(schema);
