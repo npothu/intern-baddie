@@ -3,6 +3,13 @@ import { v } from "convex/values";
 import { watchValidator } from "./watch_schema";
 import { referralTables } from "./referral_schema";
 
+const reportRef = v.object({
+  id: v.id("resumeReports"),
+  stats: v.optional(v.object({
+    jdSource: v.string(), changed: v.number(), total: v.number(), notes: v.number(),
+  })),
+});
+
 // Convex backend for the optional STORE=convex TrackerStore driver.
 //
 // Four tables mirror the "human state" the seam stores:
@@ -170,6 +177,8 @@ export default defineSchema({
     watchExpiration: v.optional(v.number()),
     lastPushAt: v.optional(v.number()),
     lastSyncAt: v.optional(v.number()),
+    syncUntil: v.optional(v.number()),
+    syncPending: v.optional(v.boolean()),
     lastError: v.optional(v.string()),
     lastErrorAt: v.optional(v.number()),
     llmCallsToday: v.optional(v.number()),
@@ -223,6 +232,10 @@ export default defineSchema({
     .index("by_user_state", ["user", "state"])
     .index("by_user_message", ["user", "gmailMessageId"]),
 
+  // Owned exclusively by the referencing resume version, including across
+  // user renames. Kept off the hot URL/list read path.
+  resumeReports: defineTable({ report: v.any() }),
+
   // Built resume artifacts per (user, short), stored in Convex file storage.
   // `storageId` is the primary artifact. New native builds use PDF as primary
   // and keep a DOCX companion; legacy builds may still contain DOCX only.
@@ -245,10 +258,9 @@ export default defineSchema({
     prevDocxStorageId: v.optional(v.id("_storage")),
     prevDocxFilename: v.optional(v.string()),
     prevUpdatedAt: v.optional(v.number()),
-    // Build report: what the tailor actually did (JD source and size, project
-    // selection scores, before/after bullets, LLM notes, rendered outline).
-    // Computed by resume_node.performBuild; rendered by the web app's report
-    // dialog. v.any() because it embeds profile-authored strings.
+    reportRef: v.optional(reportRef),
+    prevReportRef: v.optional(reportRef),
+    // Inline legacy builds remain readable before and during the migration.
     report: v.optional(v.any()),
     prevReport: v.optional(v.any()),
   })

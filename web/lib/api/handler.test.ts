@@ -424,6 +424,7 @@ test("resume polling reads download metadata after build status to avoid stale c
       return Response.json({ status: "success", value: null });
     }
     expect(path).toBe("tracker:getResumeUrls");
+    expect(JSON.parse(String(init.body)).args.short).toBe(short);
     return Response.json({ status: "success", value: [{ short, url: "https://example.com/new-resume.pdf", filename: "new-resume.pdf", format: "pdf" }] });
   });
   const pending = request(`/resumes/${short}`);

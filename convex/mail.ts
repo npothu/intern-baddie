@@ -535,17 +535,16 @@ export const listAccounts = internalQuery({
   },
 });
 
-// The gmailMessageIds already recorded for a user. `sync` uses this to avoid
-// re-fetching messages from Gmail it has already seen; recordOutcome's own
-// re-check is still the hard idempotency barrier for concurrent runs.
-export const listMessageIds = internalQuery({
-  args: { user: v.string() },
-  handler: async (ctx, { user }) => {
-    const rows = await ctx.db
+// Look up only this Gmail page's candidates. recordOutcome still checks
+// the same index transactionally before writing any outcome.
+export const unrecordedIds = internalQuery({
+  args: { user: v.string(), ids: v.array(v.string()) },
+  handler: async (ctx, { user, ids }) => {
+    const recorded = await Promise.all(ids.map((id) => ctx.db
       .query("mailMessages")
-      .withIndex("by_user", (q) => q.eq("user", user))
-      .collect();
-    return rows.map((r) => r.gmailMessageId);
+      .withIndex("by_user_message", (q) => q.eq("user", user).eq("gmailMessageId", id))
+      .first()));
+    return ids.filter((_, i) => !recorded[i]);
   },
 });
 
@@ -606,17 +605,51 @@ export const stampError = internalMutation({
   },
 });
 
-// stampError + the accounting timestamps on a clean run. Clears a prior error
-// so a recovered account looks healthy again.
-export const stampSyncOk = internalMutation({
-  args: { rowId: v.id("mailAccounts"), lastSyncAt: v.number() },
-  handler: async (ctx, { rowId, lastSyncAt }) => {
-    if (!(await ctx.db.get(rowId))) return;
+// Two pushes can arrive before either action records its first outcome.
+// Serialize classification per connection and coalesce overlapping pushes
+// into one follow-up. A lease longer than the action timeout lets the next
+// push or reconcile recover if the worker dies without running finally.
+export const beginSync = internalMutation({
+  // staleLease: set only by the recovery run scheduled below. It acts only
+  // when that exact lease was never released; a released lease already
+  // scheduled its own follow-up, so the recovery run is a no-op then.
+  args: { user: v.string(), staleLease: v.optional(v.number()) },
+  handler: async (ctx, { user, staleLease }) => {
+    const row = await ctx.db.query("mailAccounts")
+      .withIndex("by_user", (q) => q.eq("user", user)).first();
+    if (!row) return null;
+    if (staleLease !== undefined && row.syncUntil !== staleLease) return null;
+    const now = Date.now();
+    if (row.syncUntil && row.syncUntil > now) {
+      if (!row.syncPending) {
+        await ctx.db.patch(row._id, { syncPending: true });
+        // If the leaseholder dies without finally (action timeout, runtime
+        // kill), nothing would drain this push until the next one or the
+        // daily reconcile. Recover right after the lease expires.
+        await ctx.scheduler.runAt(row.syncUntil + 1_000, internal.mail.sync,
+          { user, staleLease: row.syncUntil });
+      }
+      return null;
+    }
+    const syncUntil = now + 15 * 60_000;
+    await ctx.db.patch(row._id, { syncUntil, syncPending: undefined });
+    return { ...row, syncUntil };
+  },
+});
+
+export const finishSync = internalMutation({
+  args: { rowId: v.id("mailAccounts"), syncUntil: v.number(), error: v.optional(v.string()) },
+  handler: async (ctx, { rowId, syncUntil, error }) => {
+    const row = await ctx.db.get(rowId);
+    if (!row || row.syncUntil !== syncUntil) return;
     await ctx.db.patch(rowId, {
-      lastSyncAt,
-      lastError: undefined,
-      lastErrorAt: undefined,
+      syncUntil: undefined,
+      syncPending: undefined,
+      lastError: error,
+      lastErrorAt: error === undefined ? undefined : Date.now(),
+      lastSyncAt: error === undefined ? Date.now() : row.lastSyncAt,
     });
+    if (row.syncPending) await ctx.scheduler.runAfter(0, internal.mail.sync, { user: row.user });
   },
 });
 
@@ -1274,10 +1307,11 @@ export const notePush = internalMutation({
 });
 
 export const sync = internalAction({
-  args: { user: v.string() },
-  handler: async (ctx, { user }) => {
-    const account = await ctx.runQuery(internal.mail.getAccount, { user });
-    if (!account) return; // unconfigured account - nothing to sync
+  args: { user: v.string(), staleLease: v.optional(v.number()) },
+  handler: async (ctx, { user, staleLease }) => {
+    const account = await ctx.runMutation(internal.mail.beginSync, { user, staleLease });
+    if (!account) return;
+    let error: string | undefined;
     const rowId = account._id;
     try {
       const token = await refreshAccessToken(ctx, account);
@@ -1309,17 +1343,20 @@ export const sync = internalAction({
         cursor = fb.cursor;
       }
 
-      // Fetch + record each candidate message not already recorded. The
-      // recordOutcome mutation re-checks, so this pre-filter only avoids
-      // re-fetching known messages from Gmail - it is not the barrier.
-      const recorded = new Set(
-        await ctx.runQuery(internal.mail.listMessageIds, { user }),
-      );
-      for (const id of candidateIds) {
+      // Gmail may repeat an id within or across pages. Bound index ranges
+      // per query even for a large seven-day fallback, and skip empty pushes.
+      const uniqueIds = [...new Set(candidateIds)];
+      const fresh: string[] = [];
+      for (let i = 0; i < uniqueIds.length; i += 100) {
+        fresh.push(...await ctx.runQuery(internal.mail.unrecordedIds, {
+          user, ids: uniqueIds.slice(i, i + 100),
+        }));
+      }
+      let apps: ReturnType<typeof applicationCandidate>[] | undefined;
+      for (const id of fresh) {
         const current = await ctx.runQuery(internal.mail.getAccount, { user });
         if (current?._id !== account._id) return;
 
-        if (recorded.has(id)) continue;
         const msg = await fetchMessage(token, id);
         if (!msg) continue;
         const headers = {
@@ -1349,7 +1386,8 @@ export const sync = internalAction({
         }
         let candidates: Array<{ short: string; company: string; title: string; score: number }> = [];
         if (classification) {
-          const apps = await ctx.runQuery(internal.mail.listApplications, { user });
+          // Scoring uses snapshot fields only. recordOutcome reads live status.
+          apps ??= await ctx.runQuery(internal.mail.listApplications, { user });
           const f = fromParts(headers.from);
           candidates = scoreCandidates(
             { fromAddr: f.addr, fromName: f.name, subject: headers.subject, body: bodyText },
@@ -1368,24 +1406,18 @@ export const sync = internalAction({
         });
       }
 
-      // Advance the cursor MONOTONICALLY (never regress), then clock the run.
+      // Advance the cursor monotonically, even when every id was recorded.
       if (cursor != null) {
         await ctx.runMutation(internal.mail.advanceHistory, {
           rowId,
           historyId: cursor,
         });
       }
-      await ctx.runMutation(internal.mail.stampSyncOk, {
-        rowId,
-        lastSyncAt: Date.now(),
-      });
     } catch (err) {
-      // A broken sync must not crash-loop the scheduler: stamp and swallow.
-      await ctx.runMutation(internal.mail.stampError, {
-        rowId,
-        message: shortError(err),
-      });
+      error = shortError(err);
       console.error("gmail sync failed", err);
+    } finally {
+      await ctx.runMutation(internal.mail.finishSync, { rowId, syncUntil: account.syncUntil, error });
     }
   },
 });

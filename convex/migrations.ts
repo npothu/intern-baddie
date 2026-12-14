@@ -24,6 +24,7 @@ import { ConvexError, v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalAction, internalMutation, internalQuery } from "./_generated/server";
+import { deleteReports, saveReport } from "./resume_reports";
 import { maintenanceOn } from "./maintenance";
 
 // How a row's logical identity is scoped to its user. Two rows with the same
@@ -171,7 +172,10 @@ export const deleteUserBatch = internalMutation({
   handler: async (ctx, { table, user, limit }) => {
     if (!maintenanceOn()) throw new ConvexError("TRACKER_MAINTENANCE must be 1 while deleting rows");
     const page = await rowsFor(ctx.db, table, user).paginate({
-      cursor: null, numItems: limit, maximumBytesRead: MOVE_BATCH_BYTES,
+      // Each resumes row also deletes up to two report docs that this byte
+      // budget does not see; keep those pages small.
+      cursor: null, numItems: table === "resumes" ? Math.min(limit, 20) : limit,
+      maximumBytesRead: MOVE_BATCH_BYTES,
     });
     let files = 0;
     for (const row of page.page) {
@@ -183,6 +187,7 @@ export const deleteUserBatch = internalMutation({
           try { await ctx.storage.delete(r[f]); files++; } catch { /* already deleted */ }
         }
       }
+      if (table === "resumes") await deleteReports(ctx, row);
       await ctx.db.delete(row._id);
     }
     return { deleted: page.page.length as number, files, isDone: page.isDone as boolean };
@@ -325,5 +330,43 @@ export const deleteUser = internalAction({
       .map((t) => `${t}: deleted ${deleted[t]} of ${before[t]}, ${after[t]} left`);
     if (problems.length) throw new ConvexError(`post-delete verification failed: ${problems.join("; ")}`);
     return { dryRun: false, before, deleted, files, remaining: total(after) };
+  },
+});
+
+// Run once after deploy. Each page moves both versions atomically. No
+// maintenance window needed: new builds already use refs, and concurrent
+// changes to a page cause a transactional retry. Restarting is safe.
+export const moveResumeReportsPage = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db.query("resumes").paginate({
+      cursor, numItems: 100, maximumBytesRead: MOVE_BATCH_BYTES,
+    });
+    let moved = 0;
+    for (const row of page.page) {
+      if (row.report === undefined && row.prevReport === undefined) continue;
+      await ctx.db.patch(row._id, {
+        reportRef: row.reportRef ?? await saveReport(ctx, row.report),
+        prevReportRef: row.prevReportRef ?? await saveReport(ctx, row.prevReport),
+        report: undefined, prevReport: undefined,
+      });
+      moved++;
+    }
+    return { moved, cursor: page.continueCursor, isDone: page.isDone };
+  },
+});
+
+export const moveResumeReports = internalAction({
+  args: {},
+  handler: async (ctx): Promise<number> => {
+    let cursor: string | null = null;
+    let moved = 0;
+    for (;;) {
+      const page: { moved: number; cursor: string; isDone: boolean } =
+        await ctx.runMutation(internal.migrations.moveResumeReportsPage, { cursor });
+      moved += page.moved;
+      if (page.isDone) return moved;
+      cursor = page.cursor;
+    }
   },
 });

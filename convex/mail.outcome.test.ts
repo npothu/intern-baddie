@@ -306,6 +306,9 @@ test("LLM fallback is queue-only even with a decisive candidate", async () => {
 
   await t.action(internal.mail.sync, { user: "u1" });
 
+  // Gmail can replay the same history page. The paid call counter below
+  // must stay at one, even though recordOutcome alone would hide duplicate writes.
+  await t.action(internal.mail.sync, { user: "u1" });
   expect((await getApp(t, "aaaaaaaaaaaa"))!.status).toBe("applied"); // never auto
   const actions = await pendingActions(t);
   expect(actions).toHaveLength(1);

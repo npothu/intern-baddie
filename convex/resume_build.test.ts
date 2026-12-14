@@ -118,7 +118,8 @@ describe("PDF-first resume build", () => {
         });
         const stored = await t.run((ctx) => ctx.db.query("resumes").first());
         expect(stored).not.toBeNull();
-        const report = JSON.parse(stored!.report as string);
+        const [row] = await t.query(api.tracker.getResumeUrls, { user: "alice", secret: SECRET });
+        const report = JSON.parse(row.report as string);
         const docx = await t.run(async (ctx) => {
           const blob = await ctx.storage.get(stored!.docxStorageId!);
           return blob!.arrayBuffer();
@@ -291,7 +292,7 @@ describe("PDF-first resume build", () => {
     const docxPrefix = new Uint8Array(docxBlob!.bytes).slice(0, 2);
     expect([...docxPrefix]).toEqual([0x50, 0x4b]);
 
-    const report = JSON.parse(stored!.report as string);
+    const report = JSON.parse(row.report as string);
     expect(report).toMatchObject({
       format: "pdf",
       pageCount: 1,
@@ -410,7 +411,8 @@ test("saved variant builds capture the draft and protect locked text from advers
   const stored = await t.run((ctx) => ctx.db.query("resumes").first());
   expect(stored).not.toBeNull();
   expect(fetchMock).toHaveBeenCalledTimes(1);
-  const report = JSON.parse(stored!.report as string);
+  const [row] = await t.query(api.tracker.getResumeUrls, { user: stored!.user, secret: SECRET });
+  const report = JSON.parse(row.report as string);
   expect(report.projects.map((p: { after: string[] }) => p.after)).toEqual([
     ["Protected original evidence", "Shipped reliable software"],
     ["Second protected project"],
@@ -442,8 +444,8 @@ test("saved variant builds capture the draft and protect locked text from advers
       },
     ],
   });
-  const rebuilt = await t.run((ctx) => ctx.db.query("resumes").first());
-  const rebuiltReport = JSON.parse(rebuilt!.report as string);
+  const [rebuilt] = await t.query(api.tracker.getResumeUrls, { user: stored!.user, secret: SECRET });
+  const rebuiltReport = JSON.parse(rebuilt.report as string);
   expect(rebuiltReport.projects[0].after).toEqual([
     "Protected original evidence",
     "Shipped reliable software",

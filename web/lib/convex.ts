@@ -189,7 +189,7 @@ export type TickRow = {
 
 export type LedgerRecord = { [key: string]: unknown; status: string };
 
-/** The build report resume_node.performBuild stores on the resumes row. */
+/** The build report produced by resume_node.performBuild. */
 export type ResumeReport = {
   builtAt: number;
   usedLlm: boolean;
@@ -221,7 +221,15 @@ export type ResumeReport = {
   outline: string[];
 };
 
+export type ReportStats = {
+  jdSource: ResumeReport["jdSource"];
+  changed: number;
+  total: number;
+  notes: number;
+};
+
 export type ResumeMeta = {
+  stats?: ReportStats;
   url: string;
   filename: string;
   format: "pdf" | "docx";
@@ -323,8 +331,11 @@ export async function createManualApplication(
  * The Convex query returns an ARRAY of {short, url, filename, ...} rows; the
  * old cast-to-Record here silently produced a map with no usable keys, so
  * server-rendered resume links could never light up. Folded explicitly now. */
-export async function getResumeUrls(user: string): Promise<ResumeUrls> {
-  const value = await post("query", "getResumeUrls", { user });
+export async function getResumeUrls(
+  user: string,
+  options: { short?: string; summariesOnly?: boolean } = {},
+): Promise<ResumeUrls> {
+  const value = await post("query", "getResumeUrls", { user, ...options });
   const out: ResumeUrls = {};
   if (Array.isArray(value)) {
     for (const row of value as Array<Record<string, unknown>>) {
@@ -351,6 +362,7 @@ export async function getResumeUrls(user: string): Promise<ResumeUrls> {
           typeof row.docxFilename === "string" ? row.docxFilename : null,
         updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : undefined,
         report,
+        ...(row.stats ? { stats: row.stats as ReportStats } : {}),
         prevUrl: typeof row.prevUrl === "string" ? `/api/resume/files/${encodeURIComponent(short)}/previous` : null,
         prevFilename:
           typeof row.prevFilename === "string" ? row.prevFilename : null,

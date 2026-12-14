@@ -3,8 +3,9 @@
 // report summary line and the URL view state. No React and no DOM here, so
 // all of it is unit tested directly (matches-lib.test.ts).
 
+import { summarizeReport } from "../../../shared/resume-report";
 import type { TriageRow } from "@/app/(app)/page";
-import type { MatchFacts, ResumeReport } from "@/lib/convex";
+import type { MatchFacts, ReportStats, ResumeReport } from "@/lib/convex";
 import { compare, dayFromIso, parseTerm, sortTerms, termStart, type Day } from "@/lib/terms";
 import { isKnownTerm } from "@/lib/preferences";
 import { isAddedOn } from "@/lib/headline";
@@ -675,10 +676,8 @@ const JD_SOURCE: Record<ResumeReport["jdSource"], string> = {
 };
 
 /** One line about a build: "2 of 3 projects rewritten · 1 note · JD fetched". */
-export function reportSummary(report: ResumeReport): string {
-  const changed = report.projects.filter((p) => p.llmRewritten || p.overridden).length;
-  const total = report.projects.length;
-  const notes = report.notes.length;
+export function reportSummary(report: ResumeReport | ReportStats): string {
+  const { changed, total, notes } = "projects" in report ? summarizeReport(report) : report;
   return [
     `${changed} of ${total} project${total === 1 ? "" : "s"} rewritten`,
     `${notes} note${notes === 1 ? "" : "s"}`,

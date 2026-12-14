@@ -828,10 +828,18 @@ class ConvexStore:
         URLs directly; nothing is served from a committed blob. Empty on a
         failed read."""
         try:
-            rows = self._post("query", "getResumeUrls",
+            rows = self._post("query", "getResumeLinks",
                               {"user": user, "secret": self.secret})
-        except ApiError:
-            return {}
+        except ApiError as exc:
+            # An older deployment has no getResumeLinks; fall back to the
+            # full query rather than silently dropping every resume link.
+            log.warning("getResumeLinks failed for %s (%s); falling back to "
+                        "getResumeUrls", user, exc)
+            try:
+                rows = self._post("query", "getResumeUrls",
+                                  {"user": user, "secret": self.secret})
+            except ApiError:
+                return {}
         if not rows:
             return {}
         return {row["short"]: row["url"] for row in rows

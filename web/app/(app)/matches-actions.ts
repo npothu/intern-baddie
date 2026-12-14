@@ -155,7 +155,7 @@ export async function fetchResumeUrl(short: string): Promise<string | null> {
   const user = await resolveTrackerUser();
   if (!user) return null;
   if (typeof short !== "string" || !SHORT_RE.test(short)) return null;
-  const urls = await getResumeUrls(user);
+  const urls = await getResumeUrls(user, { short, summariesOnly: true });
   return urls[short]?.url ?? null;
 }
 
@@ -170,7 +170,7 @@ export async function fetchResumeMeta(
   const user = await resolveTrackerUser();
   if (!user) return null;
   if (typeof short !== "string" || !SHORT_RE.test(short)) return null;
-  const urls = await getResumeUrls(user);
+  const urls = await getResumeUrls(user, { short });
   return urls[short] ?? null;
 }
 

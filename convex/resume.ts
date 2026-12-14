@@ -1,3 +1,4 @@
+import { deleteReports, rotateReports, saveReport } from "./resume_reports";
 import { assertNotMaintenance } from "./maintenance";
 import { MAX_PROFILE_BYTES, getResume } from "../shared/resume-compose";
 import { toV2 } from "./profile_schema";
@@ -247,6 +248,7 @@ export const deleteResume = mutation({
     if (row.prevDocxStorageId) {
       await ctx.storage.delete(row.prevDocxStorageId);
     }
+    await deleteReports(ctx, row);
     await ctx.db.delete(row._id);
     // A leftover in-flight/failed build row would keep a stale badge in the
     // UI for an artifact that no longer exists, so clear it too.
@@ -632,14 +634,14 @@ export const attachResumeInternal = internalMutation({
         docxFilename,
         docxStorageId,
         updatedAt: Date.now(),
-        report,
+        ...await rotateReports(ctx, existing),
+        reportRef: await saveReport(ctx, report),
         prevStorageId: existing.storageId,
         prevFilename: existing.filename,
         prevArtifactFormat: existing.artifactFormat ?? "docx",
         prevDocxStorageId: existing.docxStorageId,
         prevDocxFilename: existing.docxFilename,
         prevUpdatedAt: existing.updatedAt,
-        prevReport: existing.report,
       });
     } else {
       await ctx.db.insert("resumes", {
@@ -651,7 +653,7 @@ export const attachResumeInternal = internalMutation({
         docxFilename,
         docxStorageId,
         updatedAt: Date.now(),
-        report,
+        reportRef: await saveReport(ctx, report),
       });
     }
   },

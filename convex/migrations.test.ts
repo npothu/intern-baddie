@@ -198,3 +198,19 @@ test("rejects malformed or identical keys", async () => {
   await expect(t.action(internal.migrations.renameUser, { from: "example", to: "bad key", dryRun: true })).rejects.toThrow();
   await expect(t.action(internal.migrations.renameUser, { from: "x", to: "x", dryRun: true })).rejects.toThrow();
 });
+
+test("user deletion also removes both versions of migrated resume reports", async () => {
+  const t = convexTest(schema);
+  await t.run(async (ctx) => {
+    await ctx.db.insert("resumes", {
+      user: "example", short: "role", filename: "new.pdf", updatedAt: 1,
+      storageId: await ctx.storage.store(new Blob(["new"])),
+      prevStorageId: await ctx.storage.store(new Blob(["old"])),
+      report: "new", prevReport: "old",
+    });
+  });
+  expect(await t.action(internal.migrations.moveResumeReports, {})).toBe(1);
+  expect(await t.run(ctx => ctx.db.query("resumeReports").collect())).toHaveLength(2);
+  await t.mutation(internal.migrations.deleteUserBatch, { table: "resumes", user: "example", limit: 10 });
+  expect(await t.run(ctx => ctx.db.query("resumeReports").collect())).toEqual([]);
+});

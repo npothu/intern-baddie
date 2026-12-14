@@ -403,6 +403,8 @@ describe("row facts", () => {
       ],
     } as unknown as ResumeReport;
     expect(reportSummary(report)).toBe("1 of 2 projects rewritten · 1 note · JD fetched");
+    expect(reportSummary({ changed: 1, total: 2, notes: 1, jdSource: "fetched" }))
+      .toBe(reportSummary(report));
   });
   test("report summary: zero projects and zero notes", () => {
     const report = { jdSource: "stub", notes: [], projects: [] } as unknown as ResumeReport;

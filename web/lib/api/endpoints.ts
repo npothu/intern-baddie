@@ -156,7 +156,7 @@ export const endpoints: Endpoint[] = [
     // Read metadata after status so a completed rebuild cannot pair a cleared
     // build marker with an older snapshot of the download URLs.
     const build = await store.fetchBuildStatus(user, short);
-    const resumes = await store.getResumeUrls(user);
+    const resumes = await store.getResumeUrls(user, { short });
     return { build, resume: resumes[short] ?? null };
   }),
   endpoint("POST", "/resumes/{short}/build", "Start a resume build or rebuild with optional refinements", s.build,
